@@ -1256,13 +1256,13 @@ The worst item decides the step's state and its `summary`; a `blocked` item
 makes the step `todo`, and a step is `blocked` only when it cannot start.
 
 - **Public prices.** `catalog` includes one `attention` item (`unpriced:<serviceId>`) per Kubernetes, database or
-  object storage provider without an unfiltered base price for `kubernetes_cluster`, `database_cluster` or `bucket`
+  object storage provider without a price rule for `kubernetes_cluster`, `database_cluster` or `bucket`
   respectively. This includes PRIVATE providers and standalone stores, even without a saved Proxmox provider.
   Only DISABLED providers are skipped. An enabled PUBLIC plan must cover that service ID or be unscoped. Any time
-  unit counts. The rule must price `existence` or a numeric resource attribute other than `autoscale_enabled` or
-  `read_endpoint_lb`, with at least one tier. A price of zero counts. The warning can remain when private plans
-  or engine-specific rules cover all customers. Adding a paid rule later also charges matching earlier usage in
-  the open billing cycle. The warning does not affect `golive`.
+  unit counts. The rule must price `existence` or a numeric resource attribute with at least one tier. A price of
+  zero counts. Filters on `service_id` must match the provider. Other filters, such as `engine`, do not exclude a
+  rule from this check. A single rule clears the warning even if some variants still run free. Adding a paid rule
+  later also charges matching earlier usage in the open billing cycle. The warning does not affect `golive`.
 - **Without `live`** only the database is read: the provider, its
   `cidrPool` and default zone, storage detection, profiles and the default
   profile, flavors and the flavors no rule prices, the enabled PUBLIC plans

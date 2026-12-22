@@ -194,10 +194,10 @@ Operator console, **System**, **Platform setup** (`/setup`): one tab per step, e
    `kubernetes_cluster` (the control plane; workers bill as servers), `database_cluster` (check each engine),
    `sandbox`, `sandbox_snapshot` and `function`. Before offering a service, check that an enabled public plan covers
    its provider. **Catalog and pricing** warns for each live Kubernetes, database or object storage provider
-   without an unfiltered public base price, including providers attached only to chosen projects. Private plans,
-   engine-specific rules and optional extras do not clear this warning. Check existing rates before adding a rule:
+   without a public price rule, including providers attached only to chosen projects. A rule for one engine clears
+   the warning, so check every engine you offer. Private plans can already cover usage. Check existing rates:
    overlapping rules can charge twice, and a new paid rule also charges matching earlier usage in the open billing
-   cycle. If the service is free on public plans, set its base price to 0. The warning does not block go-live.
+   cycle. If the service is free on public plans, set its price to 0. The warning does not block go-live.
 
    For sandboxes and functions, under **System → Price plans**,
    add the per-minute rules for `sandbox` and `function`. We used 0.00142 per vCPU-minute and 0.00018 per GiB-minute

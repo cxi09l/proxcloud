@@ -354,8 +354,8 @@ func catalogStep(s setupSnapshot) setupStep {
 	}
 	for _, provider := range s.UnpricedProviders {
 		items = append(items, setupItem{ID: "unpriced:" + provider.ID, State: stateAttention,
-			Message: fmt.Sprintf("%s: no enabled public plan has an unfiltered base price for %s. Unmatched usage bills as zero; private plans may already cover it. "+
-				"In System → Price plans, add a base rule at 0 if intentionally free. A paid rule added later also charges matching earlier usage in the open billing cycle.", provider.Name, provider.ResourceType)})
+			Message: fmt.Sprintf("%s has no price rule for %s in an enabled public plan. Usage is free on public plans; private plans may already cover it. "+
+				"In System → Price plans, add a rule at 0 if intentionally free. A paid rule added later also charges matching earlier usage in the open billing cycle.", provider.Name, provider.ResourceType)})
 	}
 	if p == nil {
 		items = append(items, setupItem{ID: "quota", State: stateBlocked, Message: "Needs a saved Proxmox provider"}, setupItem{ID: "region", State: stateBlocked, Message: "Needs a saved Proxmox provider"})
@@ -423,7 +423,7 @@ func goLiveStep(s setupSnapshot, steps []setupStep) setupStep {
 
 // setupProvider is the provider the status looks at: the one named, else the first Proxmox provider by name. A named
 // provider that does not exist is a 404; none at all is not an error.
-func (h *Handler) setupProvider(ctx context.Context, serviceID string) (*externalservice.ExternalService, error) {
+func (h *Handler) setupProvider(ctx context.Context, serviceID string, cloud []externalservice.ExternalService) (*externalservice.ExternalService, error) {
 	if serviceID != "" {
 		if h.esSvc == nil {
 			return nil, serviceNotFoundErr(serviceID)
@@ -437,55 +437,18 @@ func (h *Handler) setupProvider(ctx context.Context, serviceID string) (*externa
 		}
 		return es, nil
 	}
-	if h.esSvc == nil {
-		return nil, nil
-	}
-	all, err := h.esSvc.ListByType(ctx, externalservice.TypeCloud)
-	if err != nil {
-		return nil, err
-	}
-	all = slices.DeleteFunc(all, func(es externalservice.ExternalService) bool { return !es.IsProxmox() })
-	if len(all) == 0 {
-		return nil, nil
-	}
-	sort.Slice(all, func(i, j int) bool { return all[i].Name+"\x00"+all[i].ID < all[j].Name+"\x00"+all[j].ID })
-	return &all[0], nil
-}
-
-// A base price must apply without a particular engine or optional feature. A tier at zero is intentional.
-func hasBasePrice(rule pricing.PricePlanRule, typ *pricing.BillingResourceType) bool {
-	if len(rule.Filters) != 0 {
-		return false
-	}
-	for _, price := range rule.Prices {
-		if len(price.Tiers) == 0 || slices.ContainsFunc(price.Tiers, func(t pricing.PriceTier) bool { return t.Value == nil }) {
-			continue
-		}
-		if strings.EqualFold(price.AttributeName, "existence") {
-			return true
-		}
-		if price.AttributeName == "autoscale_enabled" || price.AttributeName == "read_endpoint_lb" {
-			continue
-		}
-		if kind, err := typ.AttributeTypeByName(price.AttributeName); err == nil && kind == "number" {
-			return true
+	for i := range cloud {
+		if cloud[i].IsProxmox() {
+			return &cloud[i], nil
 		}
 	}
-	return false
+	return nil, nil
 }
 
 // Published services are site-wide, including object stores outside a managed installation.
-func readSetupPrices(ctx context.Context, services *externalservice.Service, prices *pricing.Repo, s *setupSnapshot) error {
-	var all []externalservice.ExternalService
-	if services != nil {
-		var err error
-		all, err = services.ListByType(ctx, externalservice.TypeCloud)
-		if err != nil {
-			return err
-		}
-	}
+func readSetupPrices(ctx context.Context, cloud []externalservice.ExternalService, prices *pricing.Repo, s *setupSnapshot) error {
 	var candidates []setupProviderPrice
-	for _, es := range all {
+	for _, es := range cloud {
 		if es.IsDisabled() {
 			continue
 		}
@@ -502,14 +465,12 @@ func readSetupPrices(ctx context.Context, services *externalservice.Service, pri
 		}
 		candidates = append(candidates, setupProviderPrice{es.ID, es.Name, typ})
 	}
-	types := make(map[string]*pricing.BillingResourceType)
-	for _, typ := range billingresource.Catalog() {
-		types[typ.ResourceType] = pricing.FromAPIResourceType(typ)
-	}
+	catalog := pricing.FromAPIResourceTypes(billingresource.Catalog())
 	plans, err := prices.PublicPricePlans(ctx)
 	if err != nil {
 		return err
 	}
+	engine := pricing.NewEngine(nil)
 	for _, plan := range plans {
 		coversPVE := s.Provider == nil || plan.IsServiceProviderScoped(s.Provider.ID)
 		if coversPVE {
@@ -526,19 +487,12 @@ func readSetupPrices(ctx context.Context, services *externalservice.Service, pri
 				if coversPVE && strings.EqualFold(r.ResourceType, "instance") {
 					s.InstanceRules++
 				}
-				typ := types[strings.ToLower(r.ResourceType)]
-				if len(candidates) == 0 || typ == nil || !hasBasePrice(r, typ) {
-					continue
-				}
 				candidates = slices.DeleteFunc(candidates, func(p setupProviderPrice) bool {
-					return typ.ResourceType == p.ResourceType && plan.IsServiceProviderScoped(p.ID)
+					return strings.EqualFold(r.ResourceType, p.ResourceType) && plan.IsServiceProviderScoped(p.ID) && engine.HasServicePrice(r, p.ID, catalog)
 				})
 			}
 		}
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].Name+"\x00"+candidates[i].ID < candidates[j].Name+"\x00"+candidates[j].ID
-	})
 	s.UnpricedProviders = candidates
 	return nil
 }
@@ -547,7 +501,15 @@ func readSetupPrices(ctx context.Context, services *externalservice.Service, pri
 func (h *Handler) readSetupSnapshot(ctx context.Context, serviceID string, live bool) (setupSnapshot, error) {
 	s := setupSnapshot{Scheduler: h.jobsScheduler, APIBaseURL: h.apiBaseURL}
 	var err error
-	if s.Provider, err = h.setupProvider(ctx, serviceID); err != nil {
+	var cloud []externalservice.ExternalService
+	if h.esSvc != nil {
+		cloud, err = h.esSvc.ListByType(ctx, externalservice.TypeCloud)
+		if err != nil {
+			return s, err
+		}
+		sort.Slice(cloud, func(i, j int) bool { return cloud[i].Name+"\x00"+cloud[i].ID < cloud[j].Name+"\x00"+cloud[j].ID })
+	}
+	if s.Provider, err = h.setupProvider(ctx, serviceID, cloud); err != nil {
 		return s, err
 	}
 	if h.pveFlavors != nil {
@@ -558,7 +520,7 @@ func (h *Handler) readSetupSnapshot(ctx context.Context, serviceID string, live 
 		s.Flavors = len(fls)
 	}
 	if h.pricing != nil {
-		if err := readSetupPrices(ctx, h.esSvc, h.pricing, &s); err != nil {
+		if err := readSetupPrices(ctx, cloud, h.pricing, &s); err != nil {
 			return s, err
 		}
 		if s.Provider != nil {

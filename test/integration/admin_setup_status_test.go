@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/mutex-solutions/proxcloud/deploy/seed"
 	"github.com/mutex-solutions/proxcloud/internal/pgdoc"
 	"github.com/mutex-solutions/proxcloud/internal/platform/admin"
 	"github.com/mutex-solutions/proxcloud/internal/platform/billing"
@@ -46,6 +47,7 @@ func setupStatusEnv(t *testing.T, docs map[string][]pgdoc.M) (*pgdoc.DB, func(me
 	esSvc := externalservice.NewService(externalservice.NewRepo(db), textcrypt.New("test-key"))
 	h := admin.NewHandler(admin.NewRepo(db), nil, nil, nil, pricing.NewRepo(db), billing.NewRepo(db), nil, nil, nil, esSvc, "", iss, cid)
 	h.SetPVEFlavors(pveflavor.New(db))
+	h.SetJobsScheduler(true)
 	r := chi.NewRouter()
 	h.Routes(r)
 	return db, func(method, path, body string) (int, []setupStatusStep) {
@@ -102,7 +104,13 @@ func TestAdminSetupStatus_StandaloneObjectStore(t *testing.T) {
 
 func TestAdminSetupStatus_UnpricedProviders(t *testing.T) {
 	db, call := setupStatusEnv(t, map[string][]pgdoc.M{
-		"externalService": {{"_id": "svc-pve", "name": "lab", "type": "CLOUD", "status": "PUBLIC", "config": pgdoc.M{"provider": "proxmox", "region": "lab", "attachToNewProjects": true}}},
+		"externalService": {{"_id": "svc-pve", "name": "lab", "type": "CLOUD", "status": "PUBLIC", "config": pgdoc.M{
+			"provider": "proxmox", "region": "lab", "attachToNewProjects": true,
+			"network":      pgdoc.M{"defaultZone": "lab", "zones": pgdoc.M{"lab": pgdoc.M{"kind": "simple"}}, "cidrPool": "192.0.2.0/24"},
+			"capabilities": pgdoc.M{"detectedAt": "2026-11-01T00:00:00Z"}, "defaultStorageProfile": "std",
+			"storageProfiles": pgdoc.M{"std": pgdoc.M{"storages": pgdoc.M{"*": "local-zfs"}}},
+			"templates":       pgdoc.M{"debian-13": pgdoc.M{"vmid": 9000, "node": "lab"}},
+		}}},
 	})
 	if code, _ := call(http.MethodPost, "/admin/setup/defaults", applyAllDefaults); code != 200 {
 		t.Fatalf("apply: %d", code)
@@ -118,11 +126,11 @@ func TestAdminSetupStatus_UnpricedProviders(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	check := func(want map[string]string) string {
+	check := func(want map[string]string) {
 		t.Helper()
 		code, steps := call(http.MethodGet, "/admin/setup/status", "")
 		states := setupStatusStates(steps)
-		if code != 200 || states["golive"] == "" || states["catalog/pricePlan"] != "done" {
+		if code != 200 || states["golive"] != "done" || states["catalog/pricePlan"] != "done" {
 			t.Fatalf("status: %d %v", code, states)
 		}
 		seen := map[string]bool{}
@@ -141,7 +149,7 @@ func TestAdminSetupStatus_UnpricedProviders(t *testing.T) {
 				}
 				if step.ID != "catalog" || item.State != "attention" || seen[id] || want[id] == "" ||
 					!strings.Contains(item.Message, "Lab "+id) || !strings.Contains(item.Message, want[id]) ||
-					!strings.Contains(item.Message, "unfiltered base price") || !strings.Contains(item.Message, "private plans") ||
+					!strings.Contains(item.Message, "no price rule for "+want[id]+" in an enabled public plan") || !strings.Contains(item.Message, "private plans") ||
 					!strings.Contains(item.Message, "at 0") ||
 					!strings.Contains(item.Message, "earlier usage in the open billing cycle") {
 					t.Fatalf("unexpected warning: %+v", item)
@@ -152,9 +160,8 @@ func TestAdminSetupStatus_UnpricedProviders(t *testing.T) {
 		if len(seen) != len(want) {
 			t.Fatalf("warnings: got %v, want %v", seen, want)
 		}
-		return states["golive"]
 	}
-	before := check(nil)
+	check(nil)
 	for id, provider := range map[string]string{"k8s": "kamaji", "db": "dbaas", "store": "ceph-s3", "second": "rustfs", "off": "dbaas"} {
 		status := "PUBLIC"
 		if id == "off" {
@@ -165,9 +172,7 @@ func TestAdminSetupStatus_UnpricedProviders(t *testing.T) {
 		insert("externalService", pgdoc.M{"_id": id, "name": "Lab " + id, "type": "CLOUD", "status": status, "config": pgdoc.M{"provider": provider}})
 	}
 	want := map[string]string{"k8s": "kubernetes_cluster", "db": "database_cluster", "store": "bucket", "second": "bucket"}
-	if after := check(want); after != before {
-		t.Fatalf("warnings changed go-live from %s to %s", before, after)
-	}
+	check(want)
 	if counts := setupDefaultsCounts(t, db); counts["pricePlan"] != 1 || counts["pricePlanRule"] != 7 {
 		t.Fatalf("status changed the defaults: %v", counts)
 	}
@@ -187,25 +192,31 @@ func TestAdminSetupStatus_UnpricedProviders(t *testing.T) {
 		insert("pricePlanRule", pgdoc.M{"pricePlanId": plan["_id"], "resourceType": "bucket", "timeUnit": "month", "prices": prices("size_gb", "1")})
 	}
 	check(want)
-	insert("pricePlan", pgdoc.M{"_id": "scoped", "enabled": true, "accessMode": "PUBLIC", "serviceProviders": []any{pgdoc.M{"serviceId": "store"}}})
-	insert("pricePlanRule", pgdoc.M{"pricePlanId": "scoped", "resourceType": "bucket", "timeUnit": "month", "prices": prices("size_gb", "1")})
+	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "bucket", "timeUnit": "month", "prices": prices("size_gb", "1"),
+		"filters": []any{pgdoc.M{"attributeName": "service_id", "operator": "eq", "value": "store"}}})
 	delete(want, "store")
 	check(want)
-	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "database_cluster", "timeUnit": "hour",
-		"prices": prices("vcpus_total", "1"), "filters": []any{pgdoc.M{"attributeName": "engine", "operator": "eq", "value": "postgresql"}}})
-	check(want)
-	for _, attr := range []string{"autoscale_enabled", "read_endpoint_lb", "unknown"} {
-		insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "database_cluster", "timeUnit": "hour", "prices": prices(attr, "1")})
-	}
+	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "database_cluster", "timeUnit": "hour", "prices": prices("unknown", "1")})
 	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "database_cluster", "timeUnit": "hour"})
 	check(want)
-	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "database_cluster", "timeUnit": "hour", "prices": prices("vcpus_total", "0")})
+	var card struct{ Rules []pgdoc.M }
+	if err := json.Unmarshal(seed.PricePlan, &card); err != nil {
+		t.Fatal(err)
+	}
+	for _, rule := range card.Rules {
+		filters, _ := rule["filters"].([]any)
+		if rule["resourceType"] == "database_cluster" && len(filters) > 0 {
+			rule["pricePlanId"] = plan.ID
+			insert("pricePlanRule", rule)
+		}
+	}
 	delete(want, "db")
 	check(want)
 	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "kubernetes_cluster", "timeUnit": "minute", "prices": prices("cp_replicas", "1")})
 	delete(want, "k8s")
 	check(want)
-	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "bucket", "timeUnit": "hour", "prices": prices("EXISTENCE", "0")})
+	insert("pricePlan", pgdoc.M{"_id": "scoped", "enabled": true, "accessMode": "PUBLIC", "serviceProviders": []any{pgdoc.M{"serviceId": "second"}}})
+	insert("pricePlanRule", pgdoc.M{"pricePlanId": "scoped", "resourceType": "bucket", "timeUnit": "hour", "prices": prices("EXISTENCE", "0")})
 	check(nil)
 }
 
