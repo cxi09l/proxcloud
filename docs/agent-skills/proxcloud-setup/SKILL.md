@@ -111,12 +111,12 @@ found. The values in them are starting points that the plan step checks.
    opening the host to the internet. A public host: `acme-http`. No public domain: `internal`, where every client
    has to trust the site's own CA.] Ask only when the look leaves a real choice.
 6. **Platform network,** only with managed services. The platform's own machines need a network that is not the node's
-   management network: the product keeps customers away from that one and refuses load-balancer addresses inside it.
-   So ask: is there a VLAN their router routes that the platform may use? [No: the product makes a private network on the node, for example
-   `10.90.0.0/24` unless a probe shows an overlap. It works on one node only and needs a route to it, which the
-   operator adds. When the docs of the release still say that no lab has run it, the plan says so. Yes: that VLAN on
-   the node's bridge, with its subnet, gateway, DNS and a free block of about 60 addresses.] The network cannot be
-   changed after the first install.
+   management network: the product keeps customers away from that one and refuses load-balancer addresses inside it. So
+   ask: is there a VLAN their router routes that the platform may use? [No: the product makes a private network on the
+   node, for example `10.90.0.0/24` unless a probe shows an overlap. It works on one node only and needs a route to it,
+   which the operator adds. When the docs of the release still say that no lab has run it, the plan says so. Yes: that
+   VLAN on the node's bridge, with its subnet, gateway, DNS and a free block of about 60 addresses.] The network cannot
+   be changed after the first install.
 7. **Sandbox placement,** only with sandboxes. Shared with the platform's cluster, or a separate cluster? [Shared
    when only the operator and people they trust use the site: it needs fewer machines but gives up isolation between
    sandboxes and the platform. Separate as soon as outside customers get sandboxes.]
@@ -157,7 +157,7 @@ then [references/site-lessons.md](references/site-lessons.md).
 
 Then hold the answers against the product's own conditions. With managed services, read these sections of
 `docs/managed-services.md` by their headings: **Prerequisites**, **The platform network: bridge, VLAN tag or routed**,
-**What no check reads** and **Limits on the Compose install**. Search the file for anything else, never read it whole.
+**What no check reads** and **Limits on the Compose install**. Never read that file whole.
 With object storage, read **Capacity on the system group** and **Network and DNS** in `docs/managed-object-storage.md`:
 its steps are there, not in the guide. Also read the release's notes under `docs/releases/`.
 
@@ -236,11 +236,10 @@ API key and send one message:
   `ssh <host> 'cd ~/proxcloud/deploy/compose && ./proxcloud-up.sh status'`. It prints the containers, whether the API
   is ready, the release, the TLS mode and the URLs, and no secret. **Never read `.env`:** it holds the encryption key
   and the passwords. If you do not know how to reach the portal host, that is your one question.
-- **The release is the one the site runs,** not the newest tag; without a portal, the one in the plan. After the yes
-  below, read the guide and the docs at that release.
-- **Then ask one question: continue from there?** Then make an Admin API key as the guide does if none is
-  left, read the setup status, and go on from the first step that is not done. Do not ask for or change what the site
-  already holds. Ask only what is missing, and send a plan for the rest.
+- **The release is the one the site runs,** not the newest tag; without a portal, the one in the plan.
+- **Ask one question: continue from there?** Only after the yes, read the guide and the docs at that release, make an
+  Admin API key as the guide does if none is left, and read the setup status. Go on from the first step that is not
+  done. Do not ask for or change what the site already holds. Ask only what is missing, and send a plan for the rest.
 - **Never offer to start again.** A clean start is the operator's own work, by `deploy/compose/README.md`: say so.
 
 This skill does not cover adding a service to a working site: that is in `docs/managed-services.md`.
