@@ -252,6 +252,24 @@ func TestAdminSetupStatus_FreshCompose(t *testing.T) {
 	}
 }
 
+func TestAdminSetupStatus_DatabasePlanDoesNotPriceProxmoxServers(t *testing.T) {
+	_, call := setupStatusEnv(t, map[string][]pgdoc.M{
+		"externalService": {
+			{"_id": "pve", "type": "CLOUD", "status": "PUBLIC", "config": pgdoc.M{"provider": "proxmox"}},
+			{"_id": "db", "type": "CLOUD", "status": "PUBLIC", "config": pgdoc.M{"provider": "dbaas"}},
+		},
+		"pricePlan": {
+			{"_id": "servers", "enabled": true, "accessMode": "PUBLIC", "serviceProviders": []any{pgdoc.M{"serviceId": "pve"}}},
+			{"_id": "databases", "enabled": true, "accessMode": "PUBLIC", "serviceProviders": []any{pgdoc.M{"serviceId": "db"}}},
+		},
+		"pricePlanRule": {{"pricePlanId": "databases", "resourceType": "instance", "timeUnit": "hour"}},
+	})
+	code, steps := call(http.MethodGet, "/admin/setup/status?serviceId=pve", "")
+	if got := setupStatusStates(steps)["catalog/pricePlan"]; code != 200 || got != "todo" {
+		t.Fatalf("status %d: catalog/pricePlan = %q, want todo", code, got)
+	}
+}
+
 // The catalog step reads the database: a public plan scoped to another provider does not price this one, the defaults
 // apply turns flavors, quota and region done, and an unscoped public plan with a server rule turns the price plan done.
 func TestAdminSetupStatus_CatalogAfterDefaults(t *testing.T) {
