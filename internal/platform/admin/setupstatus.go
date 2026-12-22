@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/mutex-solutions/proxcloud/internal/cloud/pve"
+	"github.com/mutex-solutions/proxcloud/internal/pgdoc"
 	"github.com/mutex-solutions/proxcloud/internal/platform/billing"
 	"github.com/mutex-solutions/proxcloud/internal/platform/externalservice"
 	"github.com/mutex-solutions/proxcloud/internal/platform/platformconfig"
@@ -61,8 +62,13 @@ type setupSnapshot struct {
 	Live          *setupLive // nil = database only
 	// PlatformOn is PROXCLOUD_PLATFORM_ENABLED; Installation is the provider's managed-services installation (nil =
 	// none). Only stepManaged reads them.
-	PlatformOn   bool
-	Installation *platformlife.Installation
+	PlatformOn        bool
+	Installation      *platformlife.Installation
+	UnpricedProviders []setupProviderPrice
+}
+
+type setupProviderPrice struct {
+	ID, Name, ResourceType string
 }
 
 // setupLive is what only the cluster and the running API know.
@@ -160,10 +166,12 @@ func setupStatus(s setupSnapshot) []setupStep {
 		blocked := func(id string) setupStep {
 			return setupStep{ID: id, State: stateBlocked, Summary: "Needs a saved Proxmox provider", Items: []setupItem{}}
 		}
+		managed := blocked(stepManaged)
+		managed.Items = appendProviderWarnings(managed.Items, s.UnpricedProviders)
 		return []setupStep{
 			{ID: stepConnect, State: stateTodo, Summary: "No Proxmox provider is saved", Items: []setupItem{}},
 			blocked(stepNetwork), blocked(stepStorage), blocked(stepTemplates), catalogStep(s), blocked(stepGoLive),
-			blocked(stepManaged),
+			managed,
 		}
 	}
 	steps := []setupStep{connectStep(s), networkStep(s), storageStep(s), templatesStep(s), catalogStep(s)}
@@ -196,7 +204,15 @@ func managedStep(s setupSnapshot) setupStep {
 			it.Message = "Managed services " + in.Name + " are a draft: finish and install them on the Managed services page"
 		}
 	}
-	return newStep(stepManaged, it.Message, it)
+	return newStep(stepManaged, it.Message, appendProviderWarnings([]setupItem{it}, s.UnpricedProviders)...)
+}
+
+func appendProviderWarnings(items []setupItem, providers []setupProviderPrice) []setupItem {
+	for _, p := range providers {
+		items = append(items, setupItem{ID: "unpriced:" + p.ID, State: stateAttention,
+			Message: fmt.Sprintf("%s has no enabled public price rule for %s. Usage bills as zero on public plans. A rule added later under System → Price plans also charges earlier usage in the open billing cycle.", p.Name, p.ResourceType)})
+	}
+	return items
 }
 
 func connectStep(s setupSnapshot) setupStep {
@@ -440,6 +456,31 @@ func (h *Handler) setupProvider(ctx context.Context, serviceID string) (*externa
 	return &all[0], nil
 }
 
+// Published services are site-wide, including object stores outside a managed installation.
+func (r *Repo) setupProviderPrices(ctx context.Context) ([]setupProviderPrice, error) {
+	var services []externalservice.ExternalService
+	filter := pgdoc.M{"type": externalservice.TypeCloud, "status": externalservice.StatusPublic}
+	if err := r.c(externalServiceCollection).Find(ctx, filter, &services); err != nil {
+		return nil, err
+	}
+	var providers []setupProviderPrice
+	for _, es := range services {
+		var typ string
+		switch {
+		case es.IsKamaji():
+			typ = "kubernetes_cluster"
+		case es.IsDbaas():
+			typ = "database_cluster"
+		case es.IsObjectStore():
+			typ = "bucket"
+		default:
+			continue
+		}
+		providers = append(providers, setupProviderPrice{es.ID, es.Name, typ})
+	}
+	return providers, nil
+}
+
 // readSetupSnapshot reads the snapshot from the database, and from the cluster when live.
 func (h *Handler) readSetupSnapshot(ctx context.Context, serviceID string, live bool) (setupSnapshot, error) {
 	s := setupSnapshot{Scheduler: h.jobsScheduler, APIBaseURL: h.apiBaseURL}
@@ -455,25 +496,33 @@ func (h *Handler) readSetupSnapshot(ctx context.Context, serviceID string, live 
 		s.Flavors = len(fls)
 	}
 	if h.pricing != nil {
+		if s.UnpricedProviders, err = h.repo.setupProviderPrices(ctx); err != nil {
+			return s, err
+		}
 		plans, err := h.pricing.PublicPricePlans(ctx)
 		if err != nil {
 			return s, err
 		}
 		for _, plan := range plans {
 			// A plan scoped to other providers bills nothing here (pricing.SelectPricePlansForService).
-			if s.Provider != nil && !plan.IsServiceProviderScoped(s.Provider.ID) {
+			coversPVE := s.Provider == nil || plan.IsServiceProviderScoped(s.Provider.ID)
+			if coversPVE {
+				s.PublicPlans++
+			} else if !slices.ContainsFunc(s.UnpricedProviders, func(p setupProviderPrice) bool { return plan.IsServiceProviderScoped(p.ID) }) {
 				continue
 			}
-			s.PublicPlans++
 			for _, tu := range pricePlanTimeUnits {
 				rules, err := h.pricing.RulesByPricePlanIDAndTimeUnit(ctx, plan.ID, tu)
 				if err != nil {
 					return s, err
 				}
 				for _, r := range rules {
-					if strings.EqualFold(r.ResourceType, "instance") {
+					if coversPVE && strings.EqualFold(r.ResourceType, "instance") {
 						s.InstanceRules++
 					}
+					s.UnpricedProviders = slices.DeleteFunc(s.UnpricedProviders, func(p setupProviderPrice) bool {
+						return strings.EqualFold(r.ResourceType, p.ResourceType) && plan.IsServiceProviderScoped(p.ID)
+					})
 				}
 			}
 		}

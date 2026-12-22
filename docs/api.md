@@ -1255,6 +1255,12 @@ and is not one of its inputs. An item's `state` is `done`, `attention` (works, b
 The worst item decides the step's state and its `summary`; a `blocked` item
 makes the step `todo`, and a step is `blocked` only when it cannot start.
 
+- **Public prices.** `managed` includes one `attention` item (`unpriced:<serviceId>`) for each PUBLIC Kubernetes,
+  database or object storage provider without a `kubernetes_cluster`, `database_cluster` or `bucket` rule respectively.
+  An enabled PUBLIC plan must cover that service ID or be unscoped. Any time unit counts. This site-wide check
+  includes standalone stores, even without a saved Proxmox provider. It checks resource types only: a rule filtered
+  to one database engine can leave others unpriced. Adding a rule later also charges matching earlier usage in the
+  open billing cycle.
 - **Without `live`** only the database is read: the provider, its
   `cidrPool` and default zone, storage detection, profiles and the default
   profile, flavors and the flavors no rule prices, the enabled PUBLIC plans

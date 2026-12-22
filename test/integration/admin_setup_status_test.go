@@ -74,6 +74,94 @@ func setupStatusStates(steps []setupStatusStep) map[string]string {
 	return out
 }
 
+func TestAdminSetupStatus_StandaloneObjectStore(t *testing.T) {
+	_, call := setupStatusEnv(t, map[string][]pgdoc.M{
+		"externalService": {{"_id": "store", "name": "Lab storage", "type": "CLOUD", "status": "PUBLIC", "config": pgdoc.M{"provider": "ceph-s3"}}},
+	})
+	code, steps := call(http.MethodGet, "/admin/setup/status", "")
+	got := setupStatusStates(steps)
+	if code != 200 || got["managed/unpriced:store"] != "attention" || got["golive"] != "blocked" {
+		t.Fatalf("standalone store: %d %v", code, got)
+	}
+}
+
+func TestAdminSetupStatus_UnpricedProviders(t *testing.T) {
+	db, call := setupStatusEnv(t, map[string][]pgdoc.M{
+		"externalService": {{"_id": "svc-pve", "name": "lab", "type": "CLOUD", "status": "PUBLIC", "config": pgdoc.M{"provider": "proxmox", "region": "lab", "attachToNewProjects": true}}},
+	})
+	if code, _ := call(http.MethodPost, "/admin/setup/defaults", applyAllDefaults); code != 200 {
+		t.Fatalf("apply: %d", code)
+	}
+	insert := func(table string, doc pgdoc.M) {
+		t.Helper()
+		if _, err := db.C(table).InsertOne(context.Background(), doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want map[string]string) string {
+		t.Helper()
+		code, steps := call(http.MethodGet, "/admin/setup/status", "")
+		states := setupStatusStates(steps)
+		if code != 200 || states["golive"] == "" || states["catalog/pricePlan"] != "done" {
+			t.Fatalf("status: %d %v", code, states)
+		}
+		seen := map[string]bool{}
+		for _, step := range steps {
+			for _, item := range step.Items {
+				id, ok := strings.CutPrefix(item.ID, "unpriced:")
+				if !ok {
+					continue
+				}
+				if step.ID != "managed" || item.State != "attention" || seen[id] || want[id] == "" ||
+					!strings.Contains(item.Message, "Lab "+id) || !strings.Contains(item.Message, want[id]) ||
+					!strings.Contains(item.Message, "earlier usage in the open billing cycle") {
+					t.Fatalf("unexpected warning: %+v", item)
+				}
+				seen[id] = true
+			}
+		}
+		if len(seen) != len(want) {
+			t.Fatalf("warnings: got %v, want %v", seen, want)
+		}
+		return states["golive"]
+	}
+	before := check(nil)
+	for id, provider := range map[string]string{"k8s": "kamaji", "db": "dbaas", "store": "ceph-s3", "second": "rustfs", "off": "dbaas"} {
+		status := "PUBLIC"
+		if id == "off" {
+			status = "DISABLED"
+		}
+		insert("externalService", pgdoc.M{"_id": id, "name": "Lab " + id, "type": "CLOUD", "status": status, "config": pgdoc.M{"provider": provider}})
+	}
+	want := map[string]string{"k8s": "kubernetes_cluster", "db": "database_cluster", "store": "bucket", "second": "bucket"}
+	if after := check(want); after != before {
+		t.Fatalf("warnings changed go-live from %s to %s", before, after)
+	}
+	if counts := setupDefaultsCounts(t, db); counts["pricePlan"] != 1 || counts["pricePlanRule"] != 7 {
+		t.Fatalf("status changed the defaults: %v", counts)
+	}
+	var plan pricing.PricePlan
+	if _, err := db.C("pricePlan").FindOne(context.Background(), pgdoc.M{}, &plan); err != nil || plan.ID == "" {
+		t.Fatalf("default plan: %v", err)
+	}
+	for _, plan := range []pgdoc.M{
+		{"_id": "disabled", "enabled": false, "accessMode": "PUBLIC"},
+		{"_id": "private", "enabled": true, "accessMode": "PRIVATE"},
+		{"_id": "other", "enabled": true, "accessMode": "PUBLIC", "serviceProviders": []any{pgdoc.M{"serviceId": "elsewhere"}}},
+	} {
+		insert("pricePlan", plan)
+		insert("pricePlanRule", pgdoc.M{"pricePlanId": plan["_id"], "resourceType": "bucket", "timeUnit": "month"})
+	}
+	check(want)
+	insert("pricePlan", pgdoc.M{"_id": "scoped", "enabled": true, "accessMode": "PUBLIC", "serviceProviders": []any{pgdoc.M{"serviceId": "store"}}})
+	insert("pricePlanRule", pgdoc.M{"pricePlanId": "scoped", "resourceType": "bucket", "timeUnit": "month"})
+	delete(want, "store")
+	check(want)
+	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "database_cluster", "timeUnit": "hour"})
+	delete(want, "db")
+	check(want)
+}
+
 // A fresh Compose install shows nothing done: the seeded billing and platform rows are not setup work. Seven steps:
 // the six of the wizard and the optional managed step.
 func TestAdminSetupStatus_FreshCompose(t *testing.T) {
