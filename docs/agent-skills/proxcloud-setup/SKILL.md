@@ -5,8 +5,7 @@ description: Set up ProxCloud on a Proxmox VE site together with its operator, f
 
 # ProxCloud setup
 
-Most of a setup is waiting for machines. The goal is that it costs the operator only minutes: every question, message
-and step that needs their hands has to be worth more than it costs, or it is left out.
+The goal is that a setup costs the operator only minutes: a question, message or step they do not need is left out.
 
 What to do at each step, the exact commands and the checks, is in the product's own guide, in the checkout of the
 release you install: `docs/onboarding-with-an-agent.md`. This skill only says how to run the conversation around it.
@@ -19,8 +18,7 @@ API) win over both.**
 - **Before the first question, read only this file and run the first probe.** Read the guide after the answers are in,
   so that the operator does not wait for it.
 - **Ask one question per message, about one thing.** Skip a question a probe already answers.
-- **Give every question a recommended answer** the operator can accept with one word, and one sentence on why the
-  choice matters.
+- **Give every question a recommended answer** they can accept with one word, and one sentence on why it matters.
 - **Keep your own words under 300 per message,** tables included but not their bars, unless the operator asks for more.
   Root scripts and the commands of a moment do not count. A root script is always shown in full, as a file they open
   or a block below the message.
@@ -29,8 +27,7 @@ API) win over both.**
 - **Never ask for a secret in the chat.** A secret goes from the operator's hands into a file, and you use it as a
   file. If one is pasted anyway: do not repeat it, do not write it anywhere, do not use it, say once that it should
   be replaced, and go on with the file route.
-- **After each step, one line:** the step, what its check answered, every warning. No other narration, also not
-  through the long waits.
+- **After each step, one line:** the step, what its check answered, every warning. No other narration, also not in long waits.
 - **After a refusal, a failed check or a failed run, read the answer.** You may correct a mistake in your own call, or
   do a step of the guide you skipped, and repeat it. Everything else is one question, also where the guide says to fix
   the cause: a value the operator confirmed in the plan, or anything on a node, the portal host, a store, the network,
@@ -64,12 +61,13 @@ git ls-remote --tags --refs --sort=-v:refname https://github.com/mutex-solutions
 ssh <host> 'id -nG
   docker version --format "{{.Server.Version}}"; docker compose version --short
   command -v git; command -v openssl; ss -ltn | grep -E ":(80|443) "
-  ls ~/proxcloud/deploy/compose/.env 2>/dev/null
+  ls ~/proxcloud/deploy/compose/.env 2>/dev/null; docker compose ls -a
   ip -br addr; df -h / | tail -1'
 ```
 
 It needs Docker with Compose v2, the user in the `docker` group, `git`, `openssl`, and ports 80 and 443 free. An
-existing `.env` is an installed portal: never install over it, go to [section 6](#6-continue-a-stopped-setup).
+existing `.env`, or a project whose file is in a `deploy/compose` directory, is an installed portal, and the ports are
+its own: never install over it or ask to free them, go to [section 6](#6-continue-a-stopped-setup).
 
 **Node probe**, question 3:
 
@@ -223,7 +221,7 @@ service was); one customer workload of each chosen service runs, for object stor
 after the next full hour the open bill of the customer's billing profile lists what is charged. Then delete the Admin
 API key and send one message:
 
-- the four URLs, and that the operator console's **Platform setup** page is where the site's state is shown;
+- the four URLs, and the operator console's **Platform setup** page, which shows the site's state;
 - what is on and what was left off, and every warning that remains, in a line each;
 - what is now theirs: **the prices,** because usage is charged and bills are issued without anyone looking; **the
   key,** because nothing recovers the encryption key in `.env` and their copy has to survive the host; **the
@@ -233,10 +231,12 @@ API key and send one message:
 ## 6. Continue a stopped setup
 
 - **Read where it stopped,** and change nothing yet: `progress.md` if it is there, and for an installed portal
-  `ssh <host> 'cd ~/proxcloud/deploy/compose && ./proxcloud-up.sh status'`. It prints the containers, whether the API
-  is ready, the release, the TLS mode and the URLs, and no secret. **Never read `.env`:** it holds the encryption key
-  and the passwords. If you do not know how to reach the portal host, that is your one question.
-- **The release is the one the site runs,** not the newest tag; without a portal, the one in the plan.
+  `ssh <host> 'cd <its deploy/compose directory> && ./proxcloud-up.sh status'`. It prints the containers, the release,
+  the TLS mode and the URLs, and no secret. **Never read `.env`:** it holds the encryption key and the passwords. If
+  you cannot reach the host or that directory, how to do it is your one question.
+- **The release is the one the site runs,** not the newest tag; without a portal, the one in the plan. If it is the one
+  the guide was first written for (v0.13.0), read the guide at the first release that carries it. The guide does not
+  cover an older one: say so and stop, with one question: upgrade first by the product's docs, or continue by hand?
 - **Ask one question: continue from there?** Only after the yes, read the guide and the docs at that release, make an
   Admin API key as the guide does if none is left, and read the setup status. Go on from the first step that is not
   done. Do not ask for or change what the site already holds. Ask only what is missing, and send a plan for the rest.
