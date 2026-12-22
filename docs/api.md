@@ -1260,8 +1260,8 @@ makes the step `todo`, and a step is `blocked` only when it cannot start.
   respectively. This includes PRIVATE providers and standalone stores, even without a saved Proxmox provider.
   Only DISABLED providers are skipped. An enabled PUBLIC plan must cover that service ID or be unscoped. Any time
   unit counts. The rule must price `existence` or a numeric resource attribute with at least one tier. A price of
-  zero counts. Filters on `service_id` must match the provider. Other filters, such as `engine`, do not exclude a
-  rule from this check. A single rule clears the warning even if some variants still run free. Adding a paid rule
+  zero counts. Filters on `service_id` and `region` must match the provider. Other filters, such as `engine`, do
+  not exclude a rule. A single rule clears the warning even if some variants still run free. Adding a paid rule
   later also charges matching earlier usage in the open billing cycle. The warning does not affect `golive`.
 - **Without `live`** only the database is read: the provider, its
   `cidrPool` and default zone, storage detection, profiles and the default

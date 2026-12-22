@@ -169,7 +169,7 @@ func TestAdminSetupStatus_UnpricedProviders(t *testing.T) {
 		} else if id == "db" || id == "k8s" {
 			status = "PRIVATE"
 		}
-		insert("externalService", pgdoc.M{"_id": id, "name": "Lab " + id, "type": "CLOUD", "status": status, "config": pgdoc.M{"provider": provider}})
+		insert("externalService", pgdoc.M{"_id": id, "name": "Lab " + id, "type": "CLOUD", "status": status, "config": pgdoc.M{"provider": provider, "region": "eu"}})
 	}
 	want := map[string]string{"k8s": "kubernetes_cluster", "db": "database_cluster", "store": "bucket", "second": "bucket"}
 	check(want)
@@ -192,12 +192,28 @@ func TestAdminSetupStatus_UnpricedProviders(t *testing.T) {
 		insert("pricePlanRule", pgdoc.M{"pricePlanId": plan["_id"], "resourceType": "bucket", "timeUnit": "month", "prices": prices("size_gb", "1")})
 	}
 	check(want)
+	for _, typ := range []string{"bucket", "database_cluster", "kubernetes_cluster"} {
+		insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": typ, "timeUnit": "hour", "prices": prices("existence", "1"),
+			"filters": []any{pgdoc.M{"attributeName": "region", "operator": "eq", "value": "us"}}})
+	}
+	check(want)
+	insert("pricePlan", pgdoc.M{"_id": "scoped", "enabled": true, "accessMode": "PUBLIC", "serviceProviders": []any{pgdoc.M{"serviceId": "second"}}})
+	insert("pricePlanRule", pgdoc.M{"pricePlanId": "scoped", "resourceType": "bucket", "timeUnit": "hour", "prices": prices("EXISTENCE", "0")})
+	delete(want, "second")
+	check(want)
 	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "bucket", "timeUnit": "month", "prices": prices("size_gb", "1"),
-		"filters": []any{pgdoc.M{"attributeName": "service_id", "operator": "eq", "value": "store"}}})
+		"filters": []any{pgdoc.M{"attributeName": "service_id", "operator": "eq", "value": "second"}}})
+	check(want)
+	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "bucket", "timeUnit": "month", "prices": prices("size_gb", "1"),
+		"filters": []any{pgdoc.M{"attributeName": "service_id", "operator": "eq", "value": "store"}, pgdoc.M{"attributeName": "region", "operator": "eq", "value": "EU"}}})
 	delete(want, "store")
 	check(want)
 	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "database_cluster", "timeUnit": "hour", "prices": prices("unknown", "1")})
 	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "database_cluster", "timeUnit": "hour"})
+	for _, tiers := range [][]any{{}, {pgdoc.M{}}} {
+		insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "database_cluster", "timeUnit": "hour",
+			"prices": []any{pgdoc.M{"attributeName": "vcpus_total", "tiers": tiers}}})
+	}
 	check(want)
 	var card struct{ Rules []pgdoc.M }
 	if err := json.Unmarshal(seed.PricePlan, &card); err != nil {
@@ -207,16 +223,14 @@ func TestAdminSetupStatus_UnpricedProviders(t *testing.T) {
 		filters, _ := rule["filters"].([]any)
 		if rule["resourceType"] == "database_cluster" && len(filters) > 0 {
 			rule["pricePlanId"] = plan.ID
+			rule["filters"] = append(filters, pgdoc.M{"attributeName": "region", "operator": "eq", "value": "eu"})
 			insert("pricePlanRule", rule)
 		}
 	}
 	delete(want, "db")
 	check(want)
-	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "kubernetes_cluster", "timeUnit": "minute", "prices": prices("cp_replicas", "1")})
-	delete(want, "k8s")
-	check(want)
-	insert("pricePlan", pgdoc.M{"_id": "scoped", "enabled": true, "accessMode": "PUBLIC", "serviceProviders": []any{pgdoc.M{"serviceId": "second"}}})
-	insert("pricePlanRule", pgdoc.M{"pricePlanId": "scoped", "resourceType": "bucket", "timeUnit": "hour", "prices": prices("EXISTENCE", "0")})
+	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "kubernetes_cluster", "timeUnit": "minute", "prices": prices("cp_replicas", "1"),
+		"filters": []any{pgdoc.M{"attributeName": "region", "operator": "in", "values": []any{"eu", "ap"}}}})
 	check(nil)
 }
 

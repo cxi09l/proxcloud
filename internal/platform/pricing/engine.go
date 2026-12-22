@@ -344,14 +344,17 @@ func (e *Engine) matchesValue(filter PricePlanRuleFilter, v any, attrType string
 	return e.applyOperator(filter.Operator, filter.Value, v, attrType)
 }
 
-// HasServicePrice checks for a price, including zero. Only service_id is known before a resource exists.
-func (e *Engine) HasServicePrice(rule PricePlanRule, id string, catalog []*BillingResourceType) bool {
+// HasServicePrice checks for a price, including zero, using the two filters determined by the provider.
+func (e *Engine) HasServicePrice(rule PricePlanRule, id, region string, catalog []*BillingResourceType) bool {
 	typ := catalogTypeFor(catalog, strings.ToLower(rule.ResourceType))
 	if typ == nil {
 		return false
 	}
 	for _, f := range rule.Filters {
 		if f.AttributeName == "service_id" && !e.matchesValue(f, id, "string") {
+			return false
+		}
+		if f.AttributeName == "region" && !e.matchesValue(f, region, "string") {
 			return false
 		}
 	}

@@ -8,6 +8,7 @@
 
 - **Platform setup warns about missing public prices** (#1124). Catalog and pricing flags each Kubernetes, database
   or object storage provider without a price rule on an enabled public plan. Only disabled providers are skipped.
-  A filtered rule or a price of 0 counts. Check each engine separately (`internal/platform/admin/setupstatus.go`,
-  `internal/platform/pricing/engine.go`, `test/integration/admin_setup_status_test.go`,
+  A price of 0 counts. Provider ID and region filters must match. Check each engine separately
+  (`internal/platform/admin/setupstatus.go`, `internal/platform/pricing/engine.go`,
+  `test/integration/admin_setup_status_test.go`,
   `web/admin/src/docs/content/platform-admin/platform-setup.md`).

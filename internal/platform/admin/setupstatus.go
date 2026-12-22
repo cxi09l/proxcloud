@@ -69,7 +69,7 @@ type setupSnapshot struct {
 }
 
 type setupProviderPrice struct {
-	ID, Name, ResourceType string
+	ID, Name, ResourceType, Region string
 }
 
 // setupLive is what only the cluster and the running API know.
@@ -452,18 +452,18 @@ func readSetupPrices(ctx context.Context, cloud []externalservice.ExternalServic
 		if es.IsDisabled() {
 			continue
 		}
-		var typ string
+		var typ, region string
 		switch {
 		case es.IsKamaji():
-			typ = "kubernetes_cluster"
+			typ, region = "kubernetes_cluster", es.KamajiRegion()
 		case es.IsDbaas():
-			typ = "database_cluster"
+			typ, region = "database_cluster", es.DbaasRegion()
 		case es.IsObjectStore():
-			typ = "bucket"
+			typ, region = "bucket", es.CephRegion()
 		default:
 			continue
 		}
-		candidates = append(candidates, setupProviderPrice{es.ID, es.Name, typ})
+		candidates = append(candidates, setupProviderPrice{es.ID, es.Name, typ, region})
 	}
 	catalog := pricing.FromAPIResourceTypes(billingresource.Catalog())
 	plans, err := prices.PublicPricePlans(ctx)
@@ -488,7 +488,8 @@ func readSetupPrices(ctx context.Context, cloud []externalservice.ExternalServic
 					s.InstanceRules++
 				}
 				candidates = slices.DeleteFunc(candidates, func(p setupProviderPrice) bool {
-					return strings.EqualFold(r.ResourceType, p.ResourceType) && plan.IsServiceProviderScoped(p.ID) && engine.HasServicePrice(r, p.ID, catalog)
+					return strings.EqualFold(r.ResourceType, p.ResourceType) && plan.IsServiceProviderScoped(p.ID) &&
+						engine.HasServicePrice(r, p.ID, p.Region, catalog)
 				})
 			}
 		}

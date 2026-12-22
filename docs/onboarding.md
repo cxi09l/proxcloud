@@ -234,8 +234,9 @@ Operator console, **System**, **Platform setup** (`/setup`): one tab per step, e
      of **Storage** that is no warning of the connection test can need attention too: `importStore`, while no store
      takes `import` content. Then no OS image can be imported and **OS templates** cannot read **Done**: the
      `pvesm set` of step 1 closes it, and the warning `import-store` that comes with it.
-   - **Catalog and pricing** needs attention only for business details that were not filled (`billingDetails`), a
-     flavor that no price rule prices (`unpricedFlavors`), or more than one enabled public price plan (`pricePlan`).
+   - **Catalog and pricing** needs attention for missing business details (`billingDetails`), an unpriced flavor
+     (`unpricedFlavors`), more than one enabled public price plan (`pricePlan`), or a live Kubernetes, database
+     or object storage provider without a matching public price rule (`unpriced:<serviceId>`).
    - **Managed services (optional)** reads **To do** ("No managed-services installation yet") until the next
      chapter installs them, and **Needs attention** while that install runs or after it failed.
 
