@@ -5,8 +5,6 @@ platform on a VLAN, certificates through Cloudflare DNS. Each note is something 
 says differently. They are hints from one site, not rules: check each against the release you install before you
 act on it. Addresses below are documentation examples.
 
-Read this with the guide, before you send the plan.
-
 ## 1. Network
 
 - **The portal must reach the Proxmox API from its own network.** With the portal VM on a VLAN that the site's
@@ -55,7 +53,6 @@ Read this with the guide, before you send the plan.
 
 - **Import store.** `local` with `import` content added is the simple choice. Do not pick a store that is exported
   to another system (a CI runner, another cluster) only because it already takes imports.
-- **The first root script matched the docs** except for one line. Read it anyway; it takes a minute.
 - **Save the GitHub token before the first platform check.** Without it the check fails on a row about feature
   flags, which does not sound like a missing token.
 - **Server backups need a shared backup store.** With a node-local one the console of this release still offered
@@ -102,5 +99,3 @@ Read this with the guide, before you send the plan.
 
 - **zsh does not split unquoted variables into words,** and a here-document piped to `ssh` hands its input to the
   first command inside. Run multi-step logic with `bash <<'EOF'`, or copy a script file to the host and run that.
-- **Long waits:** poll a run every 30 seconds and a release gate every few minutes. Do not sleep in the foreground
-  for longer than the shell's time limit.

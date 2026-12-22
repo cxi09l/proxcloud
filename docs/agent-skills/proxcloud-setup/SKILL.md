@@ -13,7 +13,8 @@ rule below.
 
 What to do at each step, the exact commands and the checks, is in the product's own guide, in the checkout of the
 release you install: `docs/onboarding-with-an-agent.md`. This skill only says how to run the conversation around it.
-**Where the two disagree, the guide and the product's own answers win.**
+**Where they disagree, the guide wins over this skill, and the product's own answers (`./proxcloud-up.sh --help`, the
+API) win over both.**
 [references/site-lessons.md](references/site-lessons.md) holds what one real setup found that the guide does not say.
 
 ## How to run the setup
@@ -22,10 +23,10 @@ release you install: `docs/onboarding-with-an-agent.md`. This skill only says ho
   read the guide. Read it after the answers are in.
 - **Ask one question per message, about one thing.** Wait for the answer. Skip a question a probe already answers.
 - **Give every question a recommended answer** the operator can accept with one word, and one sentence on why the
-  choice matters. A question without a recommendation hands your work to them.
-- **Keep your own words under 300 per message,** tables included, unless the operator asks for more. Root scripts and
-  the commands of a moment do not count, and never go into the plan. A root script is always shown in full, as a file
-  they open or a block below the message.
+  choice matters.
+- **Keep your own words under 300 per message,** tables included but not their bars, unless the operator asks for more.
+  Root scripts and the commands of a moment do not count. A root script is always shown in full, as a file they open
+  or a block below the message.
 - **Change nothing while asking.** Probes only read. Collect every answer, send one plan, and execute only after the
   operator confirms it.
 - **Never ask for a secret in the chat.** A secret goes from the operator's hands into a file, and you use it as a
@@ -33,13 +34,11 @@ release you install: `docs/onboarding-with-an-agent.md`. This skill only says ho
   be replaced, and go on with the file route.
 - **After each step, one line:** the step, what its check answered, every warning. No other narration, also not
   through the long waits.
-- **After a refusal or a failed check, read the answer.** You may correct your own input and repeat the same call: a
-  wrong field, a step of the guide you skipped. You may not change a confirmed value or anything on the site to get
-  past it, work around it, or go on to the next step.
-- **Where the guide says to fix the cause of a failed run,** its table "What the agent does and what you do" says whose
-  fix it is. Yours are your own input and the API steps the table gives to the agent. A cause on the site (a node, a
-  store, the network, the router, DNS, a firewall) is one question to the operator: what happened and what you
-  recommend. Start the run again only after their answer. The guide's retry limit is an upper bound.
+- **After a refusal, a failed check or a failed run, read the answer.** You may correct a mistake in your own call, or
+  do a step of the guide you skipped, and repeat it. Everything else is one question, also where the guide says to fix
+  the cause: a value the operator confirmed in the plan, or anything on a node, the portal host, a store, the network,
+  DNS or a firewall. Say what happened and what you recommend, and go on only after the answer. The guide's retry limit
+  is an upper bound.
 - **Report honestly.** A failure is called a failure, and a step you did not check is listed as not checked.
 
 ## 1. Probe
@@ -62,14 +61,14 @@ git ls-remote --tags --refs --sort=-v:refname https://github.com/mutex-solutions
   do not ask about it.
 - **Release:** the last command prints the newest tag that is not a release candidate. That is the one to install.
 
-Two more probes follow from the answers. Both only read.
+Two more probes follow from the answers.
 
 **Host probe**, after question 2. A VM that does not exist yet is probed once the operator has made it:
 
 ```sh
 ssh <host> 'id -nG
   docker version --format "{{.Server.Version}}"; docker compose version --short
-  command -v git openssl; ss -ltn | grep -E ":(80|443) "
+  command -v git; command -v openssl; ss -ltn | grep -E ":(80|443) "
   ls ~/proxcloud/deploy/compose/.env 2>/dev/null
   ip -br addr; df -h / | tail -1'
 ```
@@ -77,7 +76,7 @@ ssh <host> 'id -nG
 It needs Docker with Compose v2, the user in the `docker` group, `git`, `openssl`, and ports 80 and 443 free. An
 existing `.env` is an installed portal: never install over it, go to [Continue or extend](#6-continue-or-extend).
 
-**Node probe**, question 3. It prints no secret:
+**Node probe**, question 3:
 
 ```sh
 pveversion | head -1; hostname; nproc; free -g | sed -n 2p
@@ -87,10 +86,8 @@ pvesh get /cluster/firewall/options; pvesh get /nodes/$(hostname)/firewall/optio
 pve-firewall localnet; pvesh get /cluster/firewall/ipset/management 2>/dev/null
 ```
 
-It shows the Proxmox version, free memory, which stores take VM disks (`images`) and which take `import` content, the
-nodes of the cluster, and the bridges and addresses. With several nodes, the operator runs it on each one the site will
-use. The network of the bridge that holds the node's own address or its default route is the node's management network:
-question 6 needs it.
+With several nodes, the operator runs it on each one the site will use. The network of the bridge that holds the node's
+own address or its default route is the node's management network: question 6 needs it.
 
 The firewall lines show `enable` for the datacenter and `nftables` for the node. Proxmox's default for both is off, so
 no value means off. The last line shows who may manage the nodes once the firewall is on: the local network, and the
@@ -137,8 +134,8 @@ found. The values in them are starting points that the plan step checks.
    when only the operator and people they trust use the site: it needs fewer machines but gives up isolation between
    sandboxes and the platform. Separate as soon as outside customers get sandboxes.]
 8. **Object storage sizes,** only with object storage. How large are the two stores, one for customers' buckets and one
-   for the platform's own data such as database backups? [100 GiB and 50 GiB, this skill's own starting point, when
-   the disk store has that much free.] The sizes cannot be changed later.
+   for the platform's own data such as database backups? [100 GiB and 50 GiB, this skill's own starting point,
+   which the plan step checks against the docs' capacity rules.] The sizes cannot be changed later.
 
 **Money.**
 
@@ -148,9 +145,7 @@ found. The values in them are starting points that the plan step checks.
 
 Do not ask about values with a good default. List them in the plan instead, where one "yes" covers them all:
 
-- every root step on a Proxmox node is the operator's: you fetch each script, show it in full and say what it
-  creates, and they read it and run that same file. When they offer you root, decline: a mistake of yours must not
-  be able to reach their hypervisor;
+- every root step on a Proxmox node is the operator's. Decline root when they offer it;
 - the release and the e-mail from the probe;
 - the Proxmox API address as the portal host reaches it. The reach test does not call the API. It prints the
   certificate's fingerprint; nothing means that the host cannot reach the address:
@@ -168,8 +163,7 @@ Do not ask about values with a good default. List them in the plan instead, wher
   which one you recommend and why;
 - the split of the platform's addresses, sized by the docs for what question 1 chose;
 - with sandboxes, their domain, a name below question 4's;
-- with object storage, its name `s3.<domain>` and its certificate mode: `acme-dns-cloudflare` when question 5 chose
-  that, which takes a Cloudflare token of its own, else `internal`.
+- with object storage, its name and certificate mode, as its page in the docs says.
 
 ## 3. Plan
 
@@ -180,53 +174,50 @@ then [references/site-lessons.md](references/site-lessons.md).
 Then hold the answers against the product's own conditions, because a plan that the first check refuses costs the
 operator a second round. With managed services, read these sections of `docs/managed-services.md` by their headings:
 **Prerequisites**, **The platform network: bridge, VLAN tag or routed**, **What no check reads** and **Limits on the
-Compose install**. The file is several thousand lines: search it for anything else, never read it whole. Object
-storage is not in the guide: its steps are in `docs/managed-object-storage.md`. Also read the release's notes under
-`docs/releases/`.
+Compose install**. The file is several thousand lines: search it for anything else, never read it whole. With object
+storage, read **Capacity on the system group** and **Network and DNS** in `docs/managed-object-storage.md`: its steps
+are there, not in the guide. Also read the release's notes under `docs/releases/`.
 
 - **An answer that breaks a condition** is not a new question. Put it first in the plan: what cannot work, why, and
-  the value you will use instead.
+  the value you will use instead, a machine or store size the docs call too small included.
 - **A service left out that this release cannot add later,** or that a chosen one needs (database backups need object
   storage), comes next, with any value of it that cannot be changed later: the operator decides it now, with the "yes".
-- **A firewall that is off** gets one sentence of its own: switching it on can lock the operator and the portal host
-  out of the node, so who may reach it is checked first.
+- **A firewall that is off** gets one sentence of its own: switching it on can cut off the operator, the portal host
+  and everything else that reaches the node today, so that is checked first.
 - **A limit of the release** that touches what the operator chose gets one line, so that the "yes" covers it.
-
-The guide can be older than the release you install (its title names its own). Where they differ,
-`./proxcloud-up.sh --help` and the API's own answers are right.
 
 Then send one message, **under 300 words with its table, and without a command or a script in it:**
 
 - what will be installed and where, and how long it takes by the guide's own times;
 - the answers and the defaults, as one short table that marks what cannot be changed later;
-- **the operator's steps, one line for each of the five moments below.** The line only names the steps. How to do them
-  comes in that moment's own message, after the "yes";
+- **the operator's steps, one line for each of the five moments below,** which only names them;
 - what you will never do (the guide's Never list, in one sentence).
 
-Ask for one confirmation. Count the words before you send it.
+Ask for one confirmation. When the plan runs over the limit, first drop the reasons for defaults nobody asked about,
+then those defaults themselves: write "the defaults of the guide" in one line and offer the list. Never drop an answer
+that cannot work, a value that cannot be changed later, a limit, the firewall sentence or a moment. If it still does
+not fit, send it longer and do not comment on its length.
 
 ## 4. Execute
 
 Follow the guide's steps in order, each with its check. Write one line to `~/proxcloud-setup/progress.md` after each
-step: the step, the result, the ids it produced, the time, and never a secret. It lets the next session continue
-without asking the operator anything again.
+step: the step, the result, the ids it produced, the time, and never a secret.
 
 The operator's hands are needed at five moments. Every hands-on step the plan found joins the nearest one, most of
-them the first. The message of a moment is sent when that moment comes, with the exact commands for the operator's own
-terminal. Never make a sixth interruption for something you could have foreseen.
+them the first. A moment's message is sent when it comes, with the exact commands for the operator's own terminal.
 
 1. **Before you start:** the DNS records, also the wildcard of the sandbox domain and the `s3` name, and what the plan
    found missing. Examples: a new portal VM with Docker, then the host probe; the route to a network the product
    makes, on the router or on the portal host and the workstation, so that it survives a reboot; `import` content on
-   the import store. **A firewall that is off** the operator switches on the way they would on any node, after
-   checking who may reach it: their own address and the portal host's have to be allowed first, one SSH session stays
-   open, and running guests need a restart after the change to nftables. You give no command for it. Then repeat the
-   reach test, and do not go on to the connect step before it prints the fingerprint. Of the secrets only those that
-   exist now: the GitHub token on the workstation and, for `acme-dns-cloudflare`, the Cloudflare token on the portal
-   host, with the one for object storage on the workstation. Give commands that never show the secret, such as
-   `umask 077; mkdir -p ~/proxcloud-setup; cd ~/proxcloud-setup`, then
-   `read -rs T && printf '%s' "$T" > github-token; unset T`. Wait for "done", then check that each file has mode 600,
-   without reading it.
+   the import store. **A firewall that is off** the operator switches on the way they would on any node, and you give
+   no command for it. Everything that reaches the node today has to be allowed first: their own address, the portal
+   host's, clients of other services such as a file share. One SSH session stays open, and running guests need a
+   restart after the change to nftables. Then repeat the reach test, and do not go on to the connect step before it
+   prints the fingerprint. Of the secrets only those that exist now: the GitHub token on the workstation and, for
+   `acme-dns-cloudflare`, the Cloudflare token on the portal host, with the one for object storage on the workstation.
+   Give commands that never show the secret: the guide's `umask` line for the directory, then in the same terminal
+   `read -rs T && printf '%s' "$T" > ~/proxcloud-setup/github-token; unset T`. Wait for "done", then check that each
+   file has mode 600, without reading it.
 2. **When the portal answers:** the first sign-in, their own copy of the portal's `.env`, and the first root script
    with the file for the secret it prints. The copy goes to a durable place the operator chooses, off the portal host
    and never into `~/proxcloud-setup`, which is deleted at the end. The Admin API key you need to fetch that script
@@ -244,11 +235,10 @@ terminal. Never make a sixth interruption for something you could have foreseen.
 
 ## 5. Verify and hand over
 
-The setup is done when the guide's final checks hold for what was chosen: every step of the setup status is `done`, or
-in `attention` only from warnings the guide lets pass (never `import-store`), and `managed` may stay `todo` when no
-managed service was chosen; one customer workload of each chosen service runs, for object storage a bucket the customer
-made; and after the next full hour the open bill of the customer's billing profile lists what is charged. Then
-delete the Admin API key and send one message:
+The setup is done when the guide's final checks hold for what was chosen (`managed` may stay `todo` when no managed
+service was); one customer workload of each chosen service runs, for object storage a bucket the customer made; and
+after the next full hour the open bill of the customer's billing profile lists what is charged. Then delete the Admin
+API key and send one message:
 
 - the four URLs, and that the operator console's **Platform setup** page is where the site's state is shown;
 - what is on and what was left off, and every warning that remains, in a line each;
@@ -262,8 +252,8 @@ delete the Admin API key and send one message:
 - **An unfinished setup** (`~/proxcloud-setup` exists, or the host probe found `.env`): read `progress.md`, then the
   setup status from the API, which says better than any note which steps are done. Ask one question: continue from
   there, or start again? Then ask only for what is still missing.
-- **An unfinished setup without that folder here:** do not ask where the folder is. The portal host's `.env` and the
-  setup status say enough, so the one question is question 2: how to reach the portal host.
+- **An unfinished setup without that folder here:** the portal host's `.env` and the setup status say enough, so the
+  one question is how to reach the portal host.
 - **A service added to a working site:** ask only the questions that service needs, then plan and execute as above.
   The portal's own backup comes first.
 - **Not this skill's job:** upgrades, and repairs beyond finishing a setup.
