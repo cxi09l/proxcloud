@@ -18,11 +18,12 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/mutex-solutions/proxcloud/internal/cloud/billingresource"
 	"github.com/mutex-solutions/proxcloud/internal/cloud/pve"
-	"github.com/mutex-solutions/proxcloud/internal/pgdoc"
 	"github.com/mutex-solutions/proxcloud/internal/platform/billing"
 	"github.com/mutex-solutions/proxcloud/internal/platform/externalservice"
 	"github.com/mutex-solutions/proxcloud/internal/platform/platformconfig"
+	"github.com/mutex-solutions/proxcloud/internal/platform/pricing"
 	"github.com/mutex-solutions/proxcloud/internal/platformlife"
 	"github.com/mutex-solutions/proxcloud/internal/templateupdates"
 	"github.com/mutex-solutions/proxcloud/pkg/httpx"
@@ -166,12 +167,10 @@ func setupStatus(s setupSnapshot) []setupStep {
 		blocked := func(id string) setupStep {
 			return setupStep{ID: id, State: stateBlocked, Summary: "Needs a saved Proxmox provider", Items: []setupItem{}}
 		}
-		managed := blocked(stepManaged)
-		managed.Items = appendProviderWarnings(managed.Items, s.UnpricedProviders)
 		return []setupStep{
 			{ID: stepConnect, State: stateTodo, Summary: "No Proxmox provider is saved", Items: []setupItem{}},
 			blocked(stepNetwork), blocked(stepStorage), blocked(stepTemplates), catalogStep(s), blocked(stepGoLive),
-			managed,
+			blocked(stepManaged),
 		}
 	}
 	steps := []setupStep{connectStep(s), networkStep(s), storageStep(s), templatesStep(s), catalogStep(s)}
@@ -204,15 +203,7 @@ func managedStep(s setupSnapshot) setupStep {
 			it.Message = "Managed services " + in.Name + " are a draft: finish and install them on the Managed services page"
 		}
 	}
-	return newStep(stepManaged, it.Message, appendProviderWarnings([]setupItem{it}, s.UnpricedProviders)...)
-}
-
-func appendProviderWarnings(items []setupItem, providers []setupProviderPrice) []setupItem {
-	for _, p := range providers {
-		items = append(items, setupItem{ID: "unpriced:" + p.ID, State: stateAttention,
-			Message: fmt.Sprintf("%s has no enabled public price rule for %s. Usage bills as zero on public plans. A rule added later under System → Price plans also charges earlier usage in the open billing cycle.", p.Name, p.ResourceType)})
-	}
-	return items
+	return newStep(stepManaged, it.Message, it)
 }
 
 func connectStep(s setupSnapshot) setupStep {
@@ -361,6 +352,11 @@ func catalogStep(s setupSnapshot) setupStep {
 		}
 		items = append(items, setupItem{ID: "unpricedFlavors", State: stateAttention, Message: "Flavors that match no price rule (or no GPU rule) are billed as zero: " + strings.Join(names, ", ")})
 	}
+	for _, provider := range s.UnpricedProviders {
+		items = append(items, setupItem{ID: "unpriced:" + provider.ID, State: stateAttention,
+			Message: fmt.Sprintf("%s: no enabled public plan has an unfiltered base price for %s. Unmatched usage bills as zero; private plans may already cover it. "+
+				"In System → Price plans, add a base rule at 0 if intentionally free. A paid rule added later also charges matching earlier usage in the open billing cycle.", provider.Name, provider.ResourceType)})
+	}
 	if p == nil {
 		items = append(items, setupItem{ID: "quota", State: stateBlocked, Message: "Needs a saved Proxmox provider"}, setupItem{ID: "region", State: stateBlocked, Message: "Needs a saved Proxmox provider"})
 	} else {
@@ -456,15 +452,43 @@ func (h *Handler) setupProvider(ctx context.Context, serviceID string) (*externa
 	return &all[0], nil
 }
 
-// Published services are site-wide, including object stores outside a managed installation.
-func (r *Repo) setupProviderPrices(ctx context.Context) ([]setupProviderPrice, error) {
-	var services []externalservice.ExternalService
-	filter := pgdoc.M{"type": externalservice.TypeCloud, "status": externalservice.StatusPublic}
-	if err := r.c(externalServiceCollection).Find(ctx, filter, &services); err != nil {
-		return nil, err
+// A base price must apply without a particular engine or optional feature. A tier at zero is intentional.
+func hasBasePrice(rule pricing.PricePlanRule, typ *pricing.BillingResourceType) bool {
+	if len(rule.Filters) != 0 {
+		return false
 	}
-	var providers []setupProviderPrice
-	for _, es := range services {
+	for _, price := range rule.Prices {
+		if len(price.Tiers) == 0 || slices.ContainsFunc(price.Tiers, func(t pricing.PriceTier) bool { return t.Value == nil }) {
+			continue
+		}
+		if strings.EqualFold(price.AttributeName, "existence") {
+			return true
+		}
+		if price.AttributeName == "autoscale_enabled" || price.AttributeName == "read_endpoint_lb" {
+			continue
+		}
+		if kind, err := typ.AttributeTypeByName(price.AttributeName); err == nil && kind == "number" {
+			return true
+		}
+	}
+	return false
+}
+
+// Published services are site-wide, including object stores outside a managed installation.
+func readSetupPrices(ctx context.Context, services *externalservice.Service, prices *pricing.Repo, s *setupSnapshot) error {
+	var all []externalservice.ExternalService
+	if services != nil {
+		var err error
+		all, err = services.ListByType(ctx, externalservice.TypeCloud)
+		if err != nil {
+			return err
+		}
+	}
+	var candidates []setupProviderPrice
+	for _, es := range all {
+		if es.IsDisabled() {
+			continue
+		}
 		var typ string
 		switch {
 		case es.IsKamaji():
@@ -476,9 +500,47 @@ func (r *Repo) setupProviderPrices(ctx context.Context) ([]setupProviderPrice, e
 		default:
 			continue
 		}
-		providers = append(providers, setupProviderPrice{es.ID, es.Name, typ})
+		candidates = append(candidates, setupProviderPrice{es.ID, es.Name, typ})
 	}
-	return providers, nil
+	types := make(map[string]*pricing.BillingResourceType)
+	for _, typ := range billingresource.Catalog() {
+		types[typ.ResourceType] = pricing.FromAPIResourceType(typ)
+	}
+	plans, err := prices.PublicPricePlans(ctx)
+	if err != nil {
+		return err
+	}
+	for _, plan := range plans {
+		coversPVE := s.Provider == nil || plan.IsServiceProviderScoped(s.Provider.ID)
+		if coversPVE {
+			s.PublicPlans++
+		} else if !slices.ContainsFunc(candidates, func(p setupProviderPrice) bool { return plan.IsServiceProviderScoped(p.ID) }) {
+			continue
+		}
+		for _, tu := range pricePlanTimeUnits {
+			rules, err := prices.RulesByPricePlanIDAndTimeUnit(ctx, plan.ID, tu)
+			if err != nil {
+				return err
+			}
+			for _, r := range rules {
+				if coversPVE && strings.EqualFold(r.ResourceType, "instance") {
+					s.InstanceRules++
+				}
+				typ := types[strings.ToLower(r.ResourceType)]
+				if len(candidates) == 0 || typ == nil || !hasBasePrice(r, typ) {
+					continue
+				}
+				candidates = slices.DeleteFunc(candidates, func(p setupProviderPrice) bool {
+					return typ.ResourceType == p.ResourceType && plan.IsServiceProviderScoped(p.ID)
+				})
+			}
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].Name+"\x00"+candidates[i].ID < candidates[j].Name+"\x00"+candidates[j].ID
+	})
+	s.UnpricedProviders = candidates
+	return nil
 }
 
 // readSetupSnapshot reads the snapshot from the database, and from the cluster when live.
@@ -496,35 +558,8 @@ func (h *Handler) readSetupSnapshot(ctx context.Context, serviceID string, live 
 		s.Flavors = len(fls)
 	}
 	if h.pricing != nil {
-		if s.UnpricedProviders, err = h.repo.setupProviderPrices(ctx); err != nil {
+		if err := readSetupPrices(ctx, h.esSvc, h.pricing, &s); err != nil {
 			return s, err
-		}
-		plans, err := h.pricing.PublicPricePlans(ctx)
-		if err != nil {
-			return s, err
-		}
-		for _, plan := range plans {
-			// A plan scoped to other providers bills nothing here (pricing.SelectPricePlansForService).
-			coversPVE := s.Provider == nil || plan.IsServiceProviderScoped(s.Provider.ID)
-			if coversPVE {
-				s.PublicPlans++
-			} else if !slices.ContainsFunc(s.UnpricedProviders, func(p setupProviderPrice) bool { return plan.IsServiceProviderScoped(p.ID) }) {
-				continue
-			}
-			for _, tu := range pricePlanTimeUnits {
-				rules, err := h.pricing.RulesByPricePlanIDAndTimeUnit(ctx, plan.ID, tu)
-				if err != nil {
-					return s, err
-				}
-				for _, r := range rules {
-					if coversPVE && strings.EqualFold(r.ResourceType, "instance") {
-						s.InstanceRules++
-					}
-					s.UnpricedProviders = slices.DeleteFunc(s.UnpricedProviders, func(p setupProviderPrice) bool {
-						return strings.EqualFold(r.ResourceType, p.ResourceType) && plan.IsServiceProviderScoped(p.ID)
-					})
-				}
-			}
 		}
 		if s.Provider != nil {
 			s.Unpriced = h.unpricedFlavorsOf(ctx, s.Provider)

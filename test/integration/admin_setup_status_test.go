@@ -76,12 +76,27 @@ func setupStatusStates(steps []setupStatusStep) map[string]string {
 
 func TestAdminSetupStatus_StandaloneObjectStore(t *testing.T) {
 	_, call := setupStatusEnv(t, map[string][]pgdoc.M{
-		"externalService": {{"_id": "store", "name": "Lab storage", "type": "CLOUD", "status": "PUBLIC", "config": pgdoc.M{"provider": "ceph-s3"}}},
+		"externalService": {
+			{"_id": "a", "name": "West", "type": "CLOUD", "status": "PUBLIC", "config": pgdoc.M{"provider": "ceph-s3"}},
+			{"_id": "c", "name": "East", "type": "CLOUD", "status": "PUBLIC", "config": pgdoc.M{"provider": "rustfs"}},
+			{"_id": "b", "name": "East", "type": "CLOUD", "status": "PRIVATE", "config": pgdoc.M{"provider": "ceph-s3"}},
+		},
 	})
 	code, steps := call(http.MethodGet, "/admin/setup/status", "")
 	got := setupStatusStates(steps)
-	if code != 200 || got["managed/unpriced:store"] != "attention" || got["golive"] != "blocked" {
+	if code != 200 || got["catalog/unpriced:a"] != "attention" || got["golive"] != "blocked" {
 		t.Fatalf("standalone store: %d %v", code, got)
+	}
+	var ids []string
+	for _, step := range steps {
+		for _, item := range step.Items {
+			if id, ok := strings.CutPrefix(item.ID, "unpriced:"); ok {
+				ids = append(ids, id)
+			}
+		}
+	}
+	if strings.Join(ids, ",") != "b,c,a" {
+		t.Fatalf("warnings by provider name then ID: %v", ids)
 	}
 }
 
@@ -91,6 +106,11 @@ func TestAdminSetupStatus_UnpricedProviders(t *testing.T) {
 	})
 	if code, _ := call(http.MethodPost, "/admin/setup/defaults", applyAllDefaults); code != 200 {
 		t.Fatalf("apply: %d", code)
+	}
+	if _, err := db.C("billingConfiguration").SetByID(context.Background(), "seed", pgdoc.M{
+		"company": pgdoc.M{"businessName": "Lab"}, "address": pgdoc.M{"address": "1 Example St", "country": "SG"},
+	}, nil); err != nil {
+		t.Fatal(err)
 	}
 	insert := func(table string, doc pgdoc.M) {
 		t.Helper()
@@ -106,14 +126,23 @@ func TestAdminSetupStatus_UnpricedProviders(t *testing.T) {
 			t.Fatalf("status: %d %v", code, states)
 		}
 		seen := map[string]bool{}
+		catalog := "done"
+		if len(want) != 0 {
+			catalog = "attention"
+		}
+		if states["catalog"] != catalog || states["managed"] != "todo" {
+			t.Fatalf("want catalog %s without managed installation: %v", catalog, states)
+		}
 		for _, step := range steps {
 			for _, item := range step.Items {
 				id, ok := strings.CutPrefix(item.ID, "unpriced:")
 				if !ok {
 					continue
 				}
-				if step.ID != "managed" || item.State != "attention" || seen[id] || want[id] == "" ||
+				if step.ID != "catalog" || item.State != "attention" || seen[id] || want[id] == "" ||
 					!strings.Contains(item.Message, "Lab "+id) || !strings.Contains(item.Message, want[id]) ||
+					!strings.Contains(item.Message, "unfiltered base price") || !strings.Contains(item.Message, "private plans") ||
+					!strings.Contains(item.Message, "at 0") ||
 					!strings.Contains(item.Message, "earlier usage in the open billing cycle") {
 					t.Fatalf("unexpected warning: %+v", item)
 				}
@@ -130,6 +159,8 @@ func TestAdminSetupStatus_UnpricedProviders(t *testing.T) {
 		status := "PUBLIC"
 		if id == "off" {
 			status = "DISABLED"
+		} else if id == "db" || id == "k8s" {
+			status = "PRIVATE"
 		}
 		insert("externalService", pgdoc.M{"_id": id, "name": "Lab " + id, "type": "CLOUD", "status": status, "config": pgdoc.M{"provider": provider}})
 	}
@@ -144,22 +175,38 @@ func TestAdminSetupStatus_UnpricedProviders(t *testing.T) {
 	if _, err := db.C("pricePlan").FindOne(context.Background(), pgdoc.M{}, &plan); err != nil || plan.ID == "" {
 		t.Fatalf("default plan: %v", err)
 	}
+	prices := func(attribute, value string) []any {
+		return []any{pgdoc.M{"attributeName": attribute, "tiers": []any{pgdoc.M{"value": value}}}}
+	}
 	for _, plan := range []pgdoc.M{
 		{"_id": "disabled", "enabled": false, "accessMode": "PUBLIC"},
-		{"_id": "private", "enabled": true, "accessMode": "PRIVATE"},
+		{"_id": "private", "enabled": true, "accessMode": "SCOPED"},
 		{"_id": "other", "enabled": true, "accessMode": "PUBLIC", "serviceProviders": []any{pgdoc.M{"serviceId": "elsewhere"}}},
 	} {
 		insert("pricePlan", plan)
-		insert("pricePlanRule", pgdoc.M{"pricePlanId": plan["_id"], "resourceType": "bucket", "timeUnit": "month"})
+		insert("pricePlanRule", pgdoc.M{"pricePlanId": plan["_id"], "resourceType": "bucket", "timeUnit": "month", "prices": prices("size_gb", "1")})
 	}
 	check(want)
 	insert("pricePlan", pgdoc.M{"_id": "scoped", "enabled": true, "accessMode": "PUBLIC", "serviceProviders": []any{pgdoc.M{"serviceId": "store"}}})
-	insert("pricePlanRule", pgdoc.M{"pricePlanId": "scoped", "resourceType": "bucket", "timeUnit": "month"})
+	insert("pricePlanRule", pgdoc.M{"pricePlanId": "scoped", "resourceType": "bucket", "timeUnit": "month", "prices": prices("size_gb", "1")})
 	delete(want, "store")
 	check(want)
+	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "database_cluster", "timeUnit": "hour",
+		"prices": prices("vcpus_total", "1"), "filters": []any{pgdoc.M{"attributeName": "engine", "operator": "eq", "value": "postgresql"}}})
+	check(want)
+	for _, attr := range []string{"autoscale_enabled", "read_endpoint_lb", "unknown"} {
+		insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "database_cluster", "timeUnit": "hour", "prices": prices(attr, "1")})
+	}
 	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "database_cluster", "timeUnit": "hour"})
+	check(want)
+	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "database_cluster", "timeUnit": "hour", "prices": prices("vcpus_total", "0")})
 	delete(want, "db")
 	check(want)
+	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "kubernetes_cluster", "timeUnit": "minute", "prices": prices("cp_replicas", "1")})
+	delete(want, "k8s")
+	check(want)
+	insert("pricePlanRule", pgdoc.M{"pricePlanId": plan.ID, "resourceType": "bucket", "timeUnit": "hour", "prices": prices("EXISTENCE", "0")})
+	check(nil)
 }
 
 // A fresh Compose install shows nothing done: the seeded billing and platform rows are not setup work. Seven steps:
