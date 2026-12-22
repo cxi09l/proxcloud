@@ -7,7 +7,7 @@ onboarding.md first: it says what each step does and what you see.
 
 The agent skill [proxcloud-setup](agent-skills/proxcloud-setup/SKILL.md) says how an agent runs the conversation with
 you around this guide: copy its folder to where your agent loads skills from, or tell any agent to read the file.
-It has been exercised in dry runs of its replies only: no live setup has been run with it yet.
+It is tested by dry runs of its replies; no live setup has been run with it yet.
 
 What this guide is built from: the routes the v0.13.0 consoles send for the same steps (`web/admin/src/pages/setup`,
 `web/admin/src/pages/platform`), [docs/api.md](api.md) and the MCP tool reference
