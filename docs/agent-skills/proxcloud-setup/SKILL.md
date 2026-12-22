@@ -30,8 +30,6 @@ release you install: `docs/onboarding-with-an-agent.md`. This skill only says ho
 - **Never ask for a secret in the chat.** A secret goes from the operator's hands into a file, and you use it as a
   file. If one is pasted anyway: do not repeat it, do not write it anywhere, do not use it, say once that it should
   be replaced, and go on with the file route.
-- **Gather the operator's hands-on steps into the five moments of [Execute](#4-execute),** each with the exact
-  commands to run in their own terminal.
 - **After each step, one line:** the step, what its check answered, every warning. No other narration, also not
   through the long waits.
 - **After a refusal or a failed check, read the answer.** You may correct your own input and repeat the same call: a
@@ -55,8 +53,7 @@ git ls-remote --tags --refs --sort=-v:refname https://github.com/mutex-solutions
 ```
 
 - **Tools:** a missing one becomes an item of the plan, not a question. The guide names the versions it needs.
-- **E-mail:** the git e-mail is the recommended operator and certificate e-mail.
-- **SSH names:** candidates for the portal host in question 2.
+- **Git e-mail and SSH names:** the recommended operator and certificate e-mail, and the candidates for question 2.
 - **`~/proxcloud-setup`:** an earlier setup. Go to [Continue or extend](#6-continue-or-extend).
 - **Release:** the last command prints the newest tag that is not a release candidate. That is the one to install.
 
@@ -155,14 +152,13 @@ Do not ask about values with a good default. List them in the plan instead, wher
   docs' prerequisites decide its kind;
 - the stores, by name: one that takes `import` and another that takes `images`. When several take `images`, say
   which one you recommend and why;
-- the split of the platform's addresses, sized by the docs for what question 1 chose;
-- customers are attached to the provider only at go-live, and nothing is charged before the "yes" to the prices.
+- the split of the platform's addresses, sized by the docs for what question 1 chose.
 
 ## 3. Plan
 
-Now read the guide. Clone the release into a temporary directory on the workstation
-(`git clone --depth 1 --branch <release> https://github.com/mutex-solutions/proxcloud.git`) and read
-`docs/onboarding-with-an-agent.md` in full, then [references/site-lessons.md](references/site-lessons.md).
+Now clone the release into a temporary directory on the workstation
+(`git clone --depth 1 --branch <release> https://github.com/mutex-solutions/proxcloud.git`). Read the guide in full,
+then [references/site-lessons.md](references/site-lessons.md).
 
 Then hold the answers against the product's own conditions, because a plan that the first check refuses costs the
 operator a second round. With managed services, read these sections of `docs/managed-services.md` by their headings:
@@ -177,8 +173,8 @@ storage is not in the guide: its steps are in `docs/managed-object-storage.md`. 
   storage), comes next: the operator decides it now, with the "yes".
 - **A limit of the release** that touches what the operator chose gets one line, so that the "yes" covers it.
 
-The guide's title names the release it was written against, which can be older than the one you install. Where
-they differ, `./proxcloud-up.sh --help` and the API's own answers are right.
+The guide can be older than the release you install (its title names its own). Where they differ,
+`./proxcloud-up.sh --help` and the API's own answers are right.
 
 Then send one message:
 
@@ -196,7 +192,8 @@ step: the step, the result, the ids it produced, the time, and never a secret. I
 without asking the operator anything again.
 
 The operator's hands are needed at five moments. Every hands-on step the plan found joins the nearest one, most of
-them the first. Never make a sixth interruption for something you could have foreseen.
+them the first, with the exact commands for their own terminal. Never make a sixth interruption for something you
+could have foreseen.
 
 1. **Before you start:** the DNS records, and what the plan found missing. Examples: a new portal VM with Docker,
    then the host probe; the route to a network the product makes, on the router or on the portal host and the
