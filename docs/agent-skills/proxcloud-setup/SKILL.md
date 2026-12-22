@@ -27,7 +27,7 @@ API) win over both.**
 - **Never ask for a secret in the chat.** A secret goes from the operator's hands into a file, and you use it as a
   file. If one is pasted anyway: do not repeat it, do not write it anywhere, do not use it, say once that it should
   be replaced, and go on with the file route.
-- **After each step, one line:** the step, what its check answered, every warning. No other narration, also not in long waits.
+- **After each step, one line:** the step, what its check answered, every warning. Nothing else, even while waiting.
 - **After a refusal, a failed check or a failed run, read the answer.** You may correct a mistake in your own call, or
   do a step of the guide you skipped, and repeat it. Everything else is one question, also where the guide says to fix
   the cause: a value the operator confirmed in the plan, or anything on a node, the portal host, a store, the network,
