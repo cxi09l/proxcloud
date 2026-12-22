@@ -1,15 +1,12 @@
 ---
 name: proxcloud-setup
-description: Set up ProxCloud on a Proxmox VE site together with its operator, from an empty node to the first customer workload - the portal, the Proxmox provider, OS templates, prices, and optionally managed Kubernetes, databases, sandboxes, functions and object storage. Use whenever the user wants to install, set up, onboard, bootstrap or deploy ProxCloud, says something like "get ProxCloud running on my Proxmox" or "turn my node into a cloud with ProxCloud", wants to continue or repair an unfinished ProxCloud install, or wants to add a managed service to an installed site. Not for changing ProxCloud's code, and not for everyday use of a site that already works.
+description: Set up ProxCloud on a Proxmox VE site together with its operator, from an empty node to the first customer workload - the portal, the Proxmox provider, OS templates, prices, and optionally managed Kubernetes, databases, sandboxes, functions and object storage. Use whenever the user wants to install, set up, onboard, bootstrap or deploy ProxCloud, says something like "get ProxCloud running on my Proxmox" or "turn my node into a cloud with ProxCloud", or wants to continue a ProxCloud setup that stopped halfway. Not for a site that already works (adding a service, an upgrade, everyday use), and not for changing ProxCloud's code.
 ---
 
 # ProxCloud setup
 
-Instructions for an agent that sets up ProxCloud with the person who will operate it.
-
 Most of a setup is waiting for machines. The goal is that it costs the operator only minutes: every question, message
-and step that needs their hands has to be worth more than it costs, or it is left out. That is the reason for every
-rule below.
+and step that needs their hands has to be worth more than it costs, or it is left out.
 
 What to do at each step, the exact commands and the checks, is in the product's own guide, in the checkout of the
 release you install: `docs/onboarding-with-an-agent.md`. This skill only says how to run the conversation around it.
@@ -19,9 +16,9 @@ API) win over both.**
 
 ## How to run the setup
 
-- **Before the first question, read only this file and run the first probe.** The operator should not wait while you
-  read the guide. Read it after the answers are in.
-- **Ask one question per message, about one thing.** Wait for the answer. Skip a question a probe already answers.
+- **Before the first question, read only this file and run the first probe.** Read the guide after the answers are in,
+  so that the operator does not wait for it.
+- **Ask one question per message, about one thing.** Skip a question a probe already answers.
 - **Give every question a recommended answer** the operator can accept with one word, and one sentence on why the
   choice matters.
 - **Keep your own words under 300 per message,** tables included but not their bars, unless the operator asks for more.
@@ -57,11 +54,9 @@ git ls-remote --tags --refs --sort=-v:refname https://github.com/mutex-solutions
 
 - **Tools:** a missing one becomes an item of the plan, not a question. The guide names the versions it needs.
 - **Git e-mail and SSH names:** the recommended operator and certificate e-mail, and the candidates for question 2.
-- **`~/proxcloud-setup`:** an earlier setup. Go to [Continue or extend](#6-continue-or-extend). When it is not there,
-  do not ask about it.
-- **Release:** the last command prints the newest tag that is not a release candidate. That is the one to install.
-
-Two more probes follow from the answers.
+- **`~/proxcloud-setup`:** an earlier setup: go to [section 6](#6-continue-a-stopped-setup). If it is not there, do not
+  ask about it.
+- **Release:** the last command prints the newest tag that is not a release candidate. A new site gets that one.
 
 **Host probe**, after question 2. A VM that does not exist yet is probed once the operator has made it:
 
@@ -74,7 +69,7 @@ ssh <host> 'id -nG
 ```
 
 It needs Docker with Compose v2, the user in the `docker` group, `git`, `openssl`, and ports 80 and 443 free. An
-existing `.env` is an installed portal: never install over it, go to [Continue or extend](#6-continue-or-extend).
+existing `.env` is an installed portal: never install over it, go to [section 6](#6-continue-a-stopped-setup).
 
 **Node probe**, question 3:
 
@@ -98,15 +93,10 @@ IP set `management` when there is one. Whatever is missing becomes an operator s
 Ask in this order, one per message. Recommendations are in brackets; replace the placeholders with what the probes
 found. The values in them are starting points that the plan step checks.
 
-**What the site offers.**
-
 1. **Scope.** What should customers be able to order on the first day? [Servers, managed Kubernetes and managed
    databases. Sandboxes, functions and object storage each add machines or addresses, and a service can usually be
    added later. I check that against the release, and the plan will tell you if one you left out has to be decided
    at the first install.]
-
-**Where it runs.**
-
 2. **Portal host.** Which Linux host runs the portal, as an SSH name you can use? [`<an SSH name from the probe>`;
    or a new VM on the node, which the operator creates: 4 vCPU, 8 GiB and 60 GiB are this skill's own starting
    point. Never the Proxmox node itself: the portal wants a host used for nothing else, and Docker writes firewall
@@ -120,25 +110,19 @@ found. The values in them are starting points that the plan step checks.
    does not exist yet. [Zone on Cloudflare and a private host: `acme-dns-cloudflare`, a trusted certificate without
    opening the host to the internet. A public host: `acme-http`. No public domain: `internal`, where every client
    has to trust the site's own CA.] Ask only when the look leaves a real choice.
-
-**Managed services, only when question 1 chose any.**
-
-6. **Platform network.** The platform's own machines need a network that is not the node's management network: the
-   product keeps customers away from that one and refuses load-balancer addresses inside it. So ask: is there a VLAN
-   their router routes that the platform may use? [No: the product makes a private network on the node, for example
+6. **Platform network,** only with managed services. The platform's own machines need a network that is not the node's
+   management network: the product keeps customers away from that one and refuses load-balancer addresses inside it.
+   So ask: is there a VLAN their router routes that the platform may use? [No: the product makes a private network on the node, for example
    `10.90.0.0/24` unless a probe shows an overlap. It works on one node only and needs a route to it, which the
    operator adds. When the docs of the release still say that no lab has run it, the plan says so. Yes: that VLAN on
    the node's bridge, with its subnet, gateway, DNS and a free block of about 60 addresses.] The network cannot be
-   changed after the first install, which is why this is a question and not a default.
+   changed after the first install.
 7. **Sandbox placement,** only with sandboxes. Shared with the platform's cluster, or a separate cluster? [Shared
    when only the operator and people they trust use the site: it needs fewer machines but gives up isolation between
    sandboxes and the platform. Separate as soon as outside customers get sandboxes.]
 8. **Object storage sizes,** only with object storage. How large are the two stores, one for customers' buckets and one
    for the platform's own data such as database backups? [100 GiB and 50 GiB, this skill's own starting point,
    which the plan step checks against the docs' capacity rules.] The sizes cannot be changed later.
-
-**Money.**
-
 9. **Invoice details.** Which business name, address and country do invoices carry? [For a lab, a placeholder name
    and their own country; they are printed on every invoice and can be changed later.] With the values you save them
    yourself, as the guide allows. An operator who would rather fill them in does it at the third moment.
@@ -171,12 +155,11 @@ Now clone the release into a temporary directory on the workstation
 (`git clone --depth 1 --branch <release> https://github.com/mutex-solutions/proxcloud.git`). Read the guide in full,
 then [references/site-lessons.md](references/site-lessons.md).
 
-Then hold the answers against the product's own conditions, because a plan that the first check refuses costs the
-operator a second round. With managed services, read these sections of `docs/managed-services.md` by their headings:
-**Prerequisites**, **The platform network: bridge, VLAN tag or routed**, **What no check reads** and **Limits on the
-Compose install**. The file is several thousand lines: search it for anything else, never read it whole. With object
-storage, read **Capacity on the system group** and **Network and DNS** in `docs/managed-object-storage.md`: its steps
-are there, not in the guide. Also read the release's notes under `docs/releases/`.
+Then hold the answers against the product's own conditions. With managed services, read these sections of
+`docs/managed-services.md` by their headings: **Prerequisites**, **The platform network: bridge, VLAN tag or routed**,
+**What no check reads** and **Limits on the Compose install**. Search the file for anything else, never read it whole.
+With object storage, read **Capacity on the system group** and **Network and DNS** in `docs/managed-object-storage.md`:
+its steps are there, not in the guide. Also read the release's notes under `docs/releases/`.
 
 - **An answer that breaks a condition** is not a new question. Put it first in the plan: what cannot work, why, and
   the value you will use instead, a machine or store size the docs call too small included.
@@ -200,8 +183,8 @@ not fit, send it longer and do not comment on its length.
 
 ## 4. Execute
 
-Follow the guide's steps in order, each with its check. Write one line to `~/proxcloud-setup/progress.md` after each
-step: the step, the result, the ids it produced, the time, and never a secret.
+Follow the guide's steps in order, each with its check. Write the confirmed plan to `~/proxcloud-setup/progress.md`,
+and after each step one line: the step, the result, the ids it produced, the time. Never a secret.
 
 The operator's hands are needed at five moments. Every hands-on step the plan found joins the nearest one, most of
 them the first. A moment's message is sent when it comes, with the exact commands for the operator's own terminal.
@@ -247,16 +230,20 @@ API key and send one message:
   upgrades,** by the release notes and `deploy/compose/README.md`;
 - what to clean up: the demo tokens and `~/proxcloud-setup`, after they confirm that their `.env` copy is elsewhere.
 
-## 6. Continue or extend
+## 6. Continue a stopped setup
 
-- **An unfinished setup** (`~/proxcloud-setup` exists, or the host probe found `.env`): read `progress.md`, then the
-  setup status from the API, which says better than any note which steps are done. Ask one question: continue from
-  there, or start again? Then ask only for what is still missing.
-- **An unfinished setup without that folder here:** the portal host's `.env` and the setup status say enough, so the
-  one question is how to reach the portal host.
-- **A service added to a working site:** ask only the questions that service needs, then plan and execute as above.
-  The portal's own backup comes first.
-- **Not this skill's job:** upgrades, and repairs beyond finishing a setup.
+- **Read where it stopped,** and change nothing yet: `progress.md` if it is there, and for an installed portal
+  `ssh <host> 'cd ~/proxcloud/deploy/compose && ./proxcloud-up.sh status'`. It prints the containers, whether the API
+  is ready, the release, the TLS mode and the URLs, and no secret. **Never read `.env`:** it holds the encryption key
+  and the passwords. If you do not know how to reach the portal host, that is your one question.
+- **The release is the one the site runs,** not the newest tag; without a portal, the one in the plan. After the yes
+  below, read the guide and the docs at that release.
+- **Then ask one question: continue from there?** Then make an Admin API key as the guide does if none is
+  left, read the setup status, and go on from the first step that is not done. Do not ask for or change what the site
+  already holds. Ask only what is missing, and send a plan for the rest.
+- **Never offer to start again.** A clean start is the operator's own work, by `deploy/compose/README.md`: say so.
+
+This skill does not cover adding a service to a working site: that is in `docs/managed-services.md`.
 
 ## Never
 
