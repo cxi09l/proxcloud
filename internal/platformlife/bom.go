@@ -18,6 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/mutex-solutions/proxcloud/deploy"
+	"github.com/mutex-solutions/proxcloud/internal/cloud/kamaji"
 )
 
 // BOM is the platform bill of materials. The YAML keys and the JSON keys of GET /admin/platform/bom are the same.
@@ -151,7 +152,8 @@ const (
 	servicesGatewayChart = "proxcloud-services-gateway"
 )
 
-// Feature returns the first component marked with name, or nil. Only sandbox is a single-component feature.
+// Feature returns the first component marked with name, or nil. Sandbox and the database engines are single-component
+// features.
 func (b *BOM) Feature(name string) *Component {
 	for i := range b.Components {
 		if b.Components[i].Feature == name {
@@ -162,7 +164,8 @@ func (b *BOM) Feature(name string) *Component {
 }
 
 // enabledFeatures are the optional features the installation settings ask for, from the closed list of
-// Component.Feature: shared sandboxes select "sandbox", and an enabled object store block selects "objectstore".
+// Component.Feature: shared sandboxes select "sandbox", an enabled object store block selects "objectstore", and each
+// database engine of spec.databases selects its operator (databases.go).
 // Features the BOM does not declare have no components to keep.
 func (s Spec) enabledFeatures() []string {
 	var out []string
@@ -171,6 +174,11 @@ func (s Spec) enabledFeatures() []string {
 	}
 	if s.ObjectStore != nil && s.ObjectStore.Enabled {
 		out = append(out, FeatureObjectStore)
+	}
+	for _, name := range s.Databases.engines() {
+		if e := databaseEngineOf(name); e != nil {
+			out = append(out, e.feature)
+		}
 	}
 	return out
 }
@@ -235,7 +243,8 @@ func ownPackage(ref string) bool {
 //   - every chart and image has a digest;
 //   - only a "-dev" release may hold a 0.0.0+ version or a "pending" digest, and "pending" only for our own packages
 //     (ghcr.io/mutex-solutions/, without the chart mirror) or a chart at a 0.0.0+ version, which has no stable digest;
-//   - component names are unique per cluster and waves ascend in the order components are listed.
+//   - component names are unique per cluster and waves ascend in the order components are listed;
+//   - kamaji and kamaji-crds come together at one version, the CRDs in an earlier wave than the controller.
 func (b *BOM) Validate() error {
 	dev := strings.HasSuffix(b.Release, "-dev")
 	var errs []error
@@ -342,6 +351,11 @@ func (b *BOM) Validate() error {
 			}
 		}
 	}
+	// The autoscaler deletes machines all the time: only from this build on does the provider look whether the VM number of
+	// a machine it deletes is another VM's by now. A -dev BOM may name the build before it, until the next is published.
+	if v := ClusterChartVersion(b); !dev && kamaji.ChartHasAutoscale(v) && capmoxBuild(b) < capmoxChecksIdentity {
+		bad("images.capmox: %q with cluster chart %s: node autoscaling needs build -pc.%d or newer, which deletes no VM that is not the machine's", b.Images.CAPMOX, v, capmoxChecksIdentity)
+	}
 	providers("capi.seed", b.CAPI.Seed)
 	providers("capi.workload", b.CAPI.Workload)
 	chart("tenantCharts.kubernetes", b.TenantCharts.Kubernetes)
@@ -349,7 +363,7 @@ func (b *BOM) Validate() error {
 
 	seen := map[string]bool{}
 	lastWave := map[string]int{}
-	var tenantStore, internalStore, gateway *Component
+	var tenantStore, internalStore, gateway, kamajiCRDs, kamajiController *Component
 	for i, c := range b.Components {
 		field := fmt.Sprintf("components[%d] %s/%s", i, c.Cluster, c.Name)
 		if c.Cluster != ClusterSeed && c.Cluster != ClusterWorkload {
@@ -377,6 +391,11 @@ func (b *BOM) Validate() error {
 		}
 		// Check names as well as feature keys: omitting the key must not make a store unconditional.
 		workloadApp := c.Cluster == ClusterWorkload && c.Install == InstallApplication
+		if c.Cluster == ClusterWorkload && c.Name == "kamaji-crds" {
+			kamajiCRDs = &b.Components[i]
+		} else if c.Cluster == ClusterWorkload && c.Name == "kamaji" {
+			kamajiController = &b.Components[i]
+		}
 		switch {
 		case c.Name == servicesGateway || c.Chart.Name == servicesGatewayChart:
 			gateway = &b.Components[i]
@@ -406,6 +425,10 @@ func (b *BOM) Validate() error {
 			if (c.Chart.Repo != mirrorRepo && c.Chart.Repo != rustfsUpstreamRepo) || c.Chart.Name != "rustfs" || movingZero.MatchString(c.Chart.Version) {
 				bad("%s: feature %q requires a pinned rustfs chart from the chart mirror or its upstream repository", field, FeatureObjectStore)
 			}
+		case databaseOperatorOf(&c) != nil:
+			for _, p := range databaseOperatorOf(&c).problems(&c) {
+				bad("%s: %s", field, p)
+			}
 		case c.Feature == FeatureSandbox:
 			if !ownPackage(c.Chart.Repo) || !workloadApp || c.Group != "" || c.Stateful {
 				bad("%s: feature %q requires a workload application of our own chart, without a group and not stateful", field, c.Feature)
@@ -417,6 +440,17 @@ func (b *BOM) Validate() error {
 		for _, v := range c.UpgradeFrom {
 			version(field+".upgradeFrom", v)
 		}
+	}
+	// The kamaji Application skips the CRDs its chart ships (componentPart), so only kamaji-crds brings them, and a wave
+	// starts when the one before it is Synced: the new CRDs are in before the new controller starts.
+	switch {
+	case (kamajiCRDs == nil) != (kamajiController == nil):
+		bad("workload components kamaji and kamaji-crds come together: the controller's CRDs are the other component")
+	case kamajiCRDs == nil:
+	case kamajiCRDs.Chart.Version != kamajiController.Chart.Version:
+		bad("workload/kamaji is version %s and workload/kamaji-crds %s: the controller and its CRDs move together", kamajiController.Chart.Version, kamajiCRDs.Chart.Version)
+	case kamajiCRDs.Wave >= kamajiController.Wave:
+		bad("workload/kamaji: wave %d must follow workload/kamaji-crds in a later wave (it is in %d)", kamajiController.Wave, kamajiCRDs.Wave)
 	}
 	if gateway != nil {
 		if tenantStore == nil || internalStore == nil {
@@ -441,6 +475,17 @@ func (b *BOM) Validate() error {
 					(c.Namespace == tenantStore.Namespace || c.Namespace == internalStore.Namespace) {
 					bad("feature %q shares namespace %q with workload component %q", FeatureObjectStore, c.Namespace, c.Name)
 				}
+			}
+		}
+	}
+	// A run takes the operator's namespace as its own (databaseOperators), so no other component may bring it.
+	for _, op := range b.Components {
+		if op.Cluster != ClusterWorkload || databaseOperatorOf(&op) == nil {
+			continue
+		}
+		for _, c := range b.Components {
+			if c.Cluster == ClusterWorkload && c.Name != op.Name && c.Namespace == op.Namespace {
+				bad("%s shares namespace %q with workload component %q", op.Name, op.Namespace, c.Name)
 			}
 		}
 	}

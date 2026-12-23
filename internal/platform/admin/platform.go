@@ -211,6 +211,9 @@ type installationView struct {
 	} `json:"credentials"`
 	// Certificates is what each stored certificate of the operator's says, by use (platform_cert.go); never its key.
 	Certificates map[string]pve.LBCertificate `json:"certificates,omitempty"`
+	// ObjectStoreHeldBy is what keeps the saved spec.objectStore block from being taken back or changed
+	// (platformlife.StoreHeldBy); absent while no run built a store.
+	ObjectStoreHeldBy []string `json:"objectStoreHeldBy,omitempty"`
 	// StoreACME names whether an ACME solver token is stored (provider only, never the token).
 	StoreACME *storeACMEView `json:"storeAcme,omitempty"`
 	// Live is set with ?live=1 only: read from the seed at request time, never stored.
@@ -239,8 +242,12 @@ func (h *Handler) platformView(r *http.Request, in *platformlife.Installation) (
 		v.SchedulerNote = platformlife.SchedulerOffNote
 	}
 	sec, err := h.platform.Secrets(r.Context(), in.ID)
-	if err != nil || sec == nil {
+	if err != nil {
 		return v, err
+	}
+	v.ObjectStoreHeldBy = in.StoreHeldBy(sec)
+	if sec == nil {
+		return v, nil
 	}
 	if sec.CAPI != nil {
 		v.Credentials.CAPI = &tokenView{TokenID: sec.CAPI.TokenID}
@@ -337,10 +344,20 @@ func (h *Handler) siteDefaults(r *http.Request, in *platformlife.Installation, b
 	return ch
 }
 
-// checked fills in from preset, normalizes it and checks it on its own and against its provider's networks. stored is
-// the spec an update replaces (nil on a create): what it already holds is not refused by a rule that came later.
-func (h *Handler) checked(r *http.Request, in *platformlife.Installation, preset string, stored *platformlife.Spec, approveDelete bool) error {
-	if err := in.Spec.PreserveObjectStore(stored, approveDelete); err != nil {
+// checked fills in from preset, normalizes it and checks it on its own and against its provider's networks. old is
+// the installation an update replaces (nil on a create): what its spec already holds is not refused by a rule that came later.
+func (h *Handler) checked(r *http.Request, in *platformlife.Installation, preset string, old *platformlife.Installation, approveDelete bool) error {
+	var stored *platformlife.Spec
+	var heldBy []string
+	var sec *platformlife.Secrets
+	if old != nil {
+		var err error
+		if sec, err = h.platform.Secrets(r.Context(), old.ID); err != nil {
+			return err
+		}
+		stored, heldBy = &old.Spec, old.StoreHeldBy(sec)
+	}
+	if err := in.Spec.PreserveObjectStore(stored, heldBy, approveDelete); err != nil {
 		return err
 	}
 	if err := platformlife.ApplyPreset(preset, &in.Spec, in.BuildsThree()); err != nil {
@@ -363,13 +380,9 @@ func (h *Handler) checked(r *http.Request, in *platformlife.Installation, preset
 	problems = append(problems, in.ArgoSourceProblems(stored)...)
 	problems = append(problems, in.ControlPlaneCountProblems()...)
 	problems = append(problems, in.SandboxProblems()...)
+	problems = append(problems, in.DatabaseProblems()...)
+	problems = append(problems, in.AutoscaleProblems()...)
 	// tls.mode secret: a certificate stored for this installation that serves the domain (none before its first save).
-	var sec *platformlife.Secrets
-	if in.ID != "" {
-		if sec, err = h.platform.Secrets(r.Context(), in.ID); err != nil {
-			return err
-		}
-	}
 	if sec == nil {
 		sec = &platformlife.Secrets{}
 	}
@@ -467,6 +480,8 @@ func (h *Handler) platformUpdate(w http.ResponseWriter, r *http.Request) {
 			}
 			platformlife.KeepMachines(&old.Spec, &next.Spec)
 			platformlife.KeepSandbox(&old.Spec, &next.Spec)
+			platformlife.KeepDatabases(&old.Spec, &next.Spec)
+			platformlife.KeepAutoscale(&old.Spec, &next.Spec)
 		}
 		if why := h.sandboxOffRefused(r.Context(), &old, &next); why != "" {
 			return nil, &invalidInstallation{status: http.StatusConflict, code: "sandbox_provider_live", msg: why, problems: []string{"spec.sandbox.placement"}}
@@ -474,7 +489,7 @@ func (h *Handler) platformUpdate(w http.ResponseWriter, r *http.Request) {
 		if code, why := h.functionsOffRefused(r.Context(), &old, &next); why != "" {
 			return nil, &invalidInstallation{status: http.StatusConflict, code: code, msg: why, problems: []string{"spec.sandbox.functions.enabled"}}
 		}
-		if err := h.checked(r, &next, req.Preset, &old.Spec, approveDelete); err != nil {
+		if err := h.checked(r, &next, req.Preset, &old, approveDelete); err != nil {
 			return nil, err
 		}
 		if why := platformlife.ControlPlaneShrink(&old, &next); why != "" {
@@ -762,7 +777,7 @@ func (h *Handler) PlatformPreflight(ctx context.Context, in *platformlife.Instal
 			checks = append(checks, platformlife.Check{ID: platformlife.CodeObjectStorePreserved, Status: platformlife.CheckFail, Message: platformlife.ErrObjectStorePreserved.Error()})
 		}
 	}
-	return checks, nil
+	return append(checks, h.platformBlockVolumesCheck(ctx, in, es)), nil
 }
 
 func (h *Handler) platformPlan(w http.ResponseWriter, r *http.Request) {
@@ -783,11 +798,9 @@ func (h *Handler) platformPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// An installed platform's change adds machines: the capacity row says whether they fit, as stage 1 of the apply will.
-	if in.Installed() && len(plan.Changes) > 0 && h.esSvc != nil {
-		es, _ := h.esSvc.Get(r.Context(), in.ServiceID)
-		if sec, _ := h.platform.Secrets(r.Context(), in.ID); es != nil && sec != nil {
-			capi, _ := platformlife.TokenClient(es, sec.CAPI)
-			plan.Blocking = append(plan.Blocking, platformlife.Preflight{Installation: in, CAPI: capi}.GrowthBlocking(r.Context())...)
+	if in.Installed() && len(plan.Changes) > 0 {
+		if short, err := h.PlatformCapacity(r.Context(), in); err == nil {
+			plan.Blocking = append(plan.Blocking, short...)
 		}
 	}
 	if in.Installed() {
@@ -802,8 +815,42 @@ func (h *Handler) platformPlan(w http.ResponseWriter, r *http.Request) {
 		// A move that replaces the platform cluster's machines: whether the node image is on every node, where one more
 		// machine has room, what blocks a drain and whether the platform is healthy, as stage 1 of the run reads it again.
 		plan.NeedRoll(in, func(to platformlife.BOMRef) platformlife.RollRead { return h.rollRead(r.Context(), in, portal, to) })
+		// A change of what a group autoscales between: what runs now, and whether the hosted control planes and what runs on
+		// each node let it, as stage 1 of the run reads it again.
+		plan.NeedAutoscale(in, func() platformlife.AutoscaleRead {
+			sec, _ := h.platform.Secrets(r.Context(), in.ID)
+			seed, workload := platformlife.RollClients(r.Context(), in, sec)
+			return platformlife.ReadAutoscale(r.Context(), in, seed, workload)
+		})
+		// Which machines answer for the load balancer addresses, when this apply or move changes it: read from the cluster's
+		// Application on the seed, as stage 7 of the run reads it again.
+		plan.NeedAnnouncers(in, func() ([]string, error) {
+			sec, _ := h.platform.Secrets(r.Context(), in.ID)
+			return platformlife.ReadChangedGroups(r.Context(), in, sec)
+		})
 	}
 	httpx.OK(w, plan)
+}
+
+// PlatformCapacity is the capacity row of the preflight alone, read now: why the settings do not fit the nodes, or nothing.
+// The plan shows it, and a run asks it again right before it holds the memory (platformlife.Runner.Capacity).
+func (h *Handler) PlatformCapacity(ctx context.Context, in *platformlife.Installation) ([]string, error) {
+	if h.esSvc == nil {
+		return nil, nil
+	}
+	es, err := h.esSvc.Get(ctx, in.ServiceID)
+	if err != nil {
+		return nil, err
+	}
+	sec, err := h.platform.Secrets(ctx, in.ID)
+	if err != nil || sec == nil {
+		return nil, err
+	}
+	capi, err := platformlife.TokenClient(es, sec.CAPI)
+	if err != nil {
+		return nil, err
+	}
+	return platformlife.Preflight{Installation: in, CAPI: capi, Portal: h.platformPortal(ctx, in)}.GrowthBlocking(ctx), nil
 }
 
 // platformPortal is the installation's Proxmox with the portal token; nil when the provider or its connection is

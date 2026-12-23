@@ -2,6 +2,7 @@ package platformlife
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -34,11 +35,12 @@ import (
 	"github.com/mutex-solutions/proxcloud/internal/templateupdates"
 )
 
-// fakeJobs is the job store: every Checkpoint from the loseAt-th on (and every Renew after it) reports a lost lease
-// without running its function, as a commit that fails its lease check rolls back.
+// fakeJobs is the job store: loseAt counts checkpoints; loseWhen can target a persisted boundary. Once lost,
+// Checkpoint and Renew report lease loss without running the checkpoint function.
 type fakeJobs struct {
 	mu          sync.Mutex
 	loseAt      int
+	loseWhen    func() bool
 	checkpoints int
 	lost        bool
 	renewErr    error // what Renew answers while the lease is not lost
@@ -61,7 +63,7 @@ func (f *fakeJobs) Renew(context.Context, *durablejobs.Job, time.Duration) error
 func (f *fakeJobs) Checkpoint(ctx context.Context, _ *durablejobs.Job, fn func(context.Context) error) error {
 	f.mu.Lock()
 	f.checkpoints++
-	if f.loseAt > 0 && f.checkpoints >= f.loseAt && !f.lost {
+	if !f.lost && ((f.loseAt > 0 && f.checkpoints >= f.loseAt) || (f.loseWhen != nil && f.loseWhen())) {
 		f.lost = true
 		if f.onLose != nil {
 			f.onLose()
@@ -121,6 +123,20 @@ type fakeState struct {
 	mu            sync.Mutex
 	run, in, sec  []byte
 	notFoundAfter bool
+	others        []Installation // of other providers
+	tenantZone    string         // the kind of every provider's default zone t0; "" = simple
+}
+
+func (f *fakeState) LegBridges(ctx context.Context, c *pve.Client) (map[string]string, error) {
+	_, in, _ := f.snapshot()
+	return legBridges(ctx, c, append([]Installation{*in}, f.others...), func(context.Context, string) (*externalservice.ExternalService, error) {
+		return providerWithZone("t0", cmp.Or(f.tenantZone, "simple")), nil
+	})
+}
+
+// providerWithZone is a provider whose only and default tenant zone is of this kind.
+func providerWithZone(zone, kind string) *externalservice.ExternalService {
+	return &externalservice.ExternalService{Config: map[string]any{"network": map[string]any{"zones": map[string]any{zone: map[string]any{"kind": kind}}}}}
 }
 
 func (f *fakeState) put(run *Run, in *Installation, sec *Secrets) {
@@ -262,17 +278,26 @@ type fakePVE struct {
 	probe   *probeEnv // the tenant path test's routes (tenantprobe_test.go)
 	keepVM  bool      // a VM delete is refused
 	// Pools made, ACL writes ("<path> <role> <token> delete=<0|1>") and tokens ("<user>!<name>") that exist, as the
-	// sandbox code writes them; refuseACL answers the next ACL write with 403.
-	pools     []string
-	acl       []string
-	tokens    []string
-	refuseACL bool
-	failed    []string // the requests of the above that Proxmox answered with a 500
-	maxMem    int64    // every node's memory in bytes (0: the nodes report none)
+	// sandbox code writes them; refuseACL answers the next ACL write with 403. tokenComments holds each token's
+	// comment (my comment is the mark the root command of step 2 puts on the platform tokens), and refuseTokenList /
+	// refuseTokenDelete answer the token list / delete of a user with 403 (a portal token without User.Modify).
+	pools             []string
+	acl               []string
+	tokens            []string
+	tokenComments     map[string]string
+	refuseTokenList   map[string]bool
+	refuseTokenDelete map[string]bool
+	deny              map[string]int // "METHOD path" → a permanent status answered every time (a refused or failed delete)
+	refuseACL         bool
+	failed            []string // the requests of the above that Proxmox answered with a 500
+	maxMem            int64    // every node's memory in bytes (0: the nodes report none)
 	// The sandbox fence's generations in the cluster firewall (security groups and IP sets by name, each with the
 	// sandbox comment), and the datacenter firewall's switch.
 	fwGroups, fwSets []string
 	dcOff            bool
+	// What the apply guard reads (pve.Service.BeforeApply): the node with a network edit nobody applied, and the vnet
+	// a leg was added to by hand on every node.
+	editedNode, legOn string
 }
 
 // sdn answers the /cluster/sdn routes and the node's network lists; false when path is not one.
@@ -295,6 +320,20 @@ func (f *fakePVE) sdn(r *http.Request, path string, data func(any)) bool {
 			ifaces = append(ifaces, map[string]any{"iface": "eno1", "type": "eth"})
 		}
 		data(ifaces)
+		return true
+	case strings.HasPrefix(path, "/nodes/") && strings.HasSuffix(path, "/network"): // the other nodes
+		data([]any{})
+		return true
+	case strings.HasPrefix(path, "/nodes/") && strings.HasSuffix(path, "/content") && strings.Contains(path, "/sdn/zones/"):
+		out := []map[string]any{}
+		for _, v := range f.vnets {
+			row := map[string]any{"vnet": v.Vnet, "status": "available"}
+			if v.Vnet == f.legOn {
+				row["status"], row["statusmsg"] = "error", "error "+v.Vnet
+			}
+			out = append(out, row)
+		}
+		data(out)
 		return true
 	case !strings.HasPrefix(path, "/cluster/sdn"):
 		return false
@@ -434,12 +473,21 @@ func (f *fakePVE) serve(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, body)
 		return
 	}
+	if st, ok := f.deny[r.Method+" "+path]; ok {
+		w.WriteHeader(st)
+		fmt.Fprint(w, `{"data":null,"message":"fake: denied"}`)
+		return
+	}
 	_ = r.ParseForm()
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
 		_ = r.ParseMultipartForm(1 << 20)
 	}
 	data := func(v any) {
-		b, _ := json.Marshal(map[string]any{"data": v})
+		whole := map[string]any{"data": v}
+		if f.editedNode != "" && path == "/nodes/"+f.editedNode+"/network" {
+			whole["changes"] = "--- /etc/network/interfaces\n+++ /etc/network/interfaces.new\n"
+		}
+		b, _ := json.Marshal(whole)
 		_, _ = w.Write(b)
 	}
 	vmid := func() (int, *fakeVM) {
@@ -768,18 +816,33 @@ func (f *fakePVE) serve(w http.ResponseWriter, r *http.Request) {
 			f.tokens = append(f.tokens, id)
 			data(map[string]any{"full-tokenid": id, "value": "minted-" + strings.TrimPrefix(parts[1], "/") + "-secret-0001"})
 		case http.MethodDelete:
+			if f.refuseTokenDelete[parts[0]] {
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, `{"data":null,"message":"Permission check failed (/access/groups/proxcloud-kube, User.Modify)"}`)
+				return
+			}
 			if !slices.Contains(f.tokens, id) {
 				f.failed = append(f.failed, "DELETE "+path)
 				pveDies(w, fmt.Sprintf("no such token '%s' for user '%s'", strings.TrimPrefix(parts[1], "/"), parts[0]))
 				return
 			}
 			f.tokens = slices.DeleteFunc(f.tokens, func(t string) bool { return t == id })
+			delete(f.tokenComments, id)
 			data(nil)
 		default:
+			if f.refuseTokenList[parts[0]] {
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, `{"data":null,"message":"Permission check failed (/access/groups/proxcloud-kube, User.Modify)"}`)
+				return
+			}
 			list := []any{}
 			for _, t := range f.tokens {
 				if user, name, _ := strings.Cut(t, "!"); user == parts[0] {
-					list = append(list, map[string]any{"tokenid": name})
+					item := map[string]any{"tokenid": name}
+					if c, ok := f.tokenComments[t]; ok {
+						item["comment"] = c
+					}
+					list = append(list, item)
 				}
 			}
 			data(list)
@@ -805,9 +868,10 @@ type fakeSeed struct {
 	deny      []denial // answered to the service account's next requests, one each, instead of serving them
 	calls     []string
 	// A small Kubernetes for the service account: objects by URL path, lists by collection path and label selector.
-	objs     map[string]map[string]any
-	extra    map[string]bool // more tokens that are the service account's (rotated ones)
-	unsynced map[string]bool // Applications ArgoCD does not sync
+	objs          map[string]map[string]any
+	listEnvelopes map[string]map[string]any // optional list envelopes by collection path; items come from the named objects
+	extra         map[string]bool           // more tokens that are the service account's (rotated ones)
+	unsynced      map[string]bool           // Applications ArgoCD does not sync
 	// resources is what ArgoCD's comparison lists per Application (status.resources). pruneOnly are Applications that
 	// stay OutOfSync after a sync that succeeded (they never prune): "current" = the last sync was of the source the
 	// Application has, anything else = it was of an earlier one. applied is every Application apply, <name>@<revision>.
@@ -815,10 +879,13 @@ type fakeSeed struct {
 	pruneOnly map[string]string
 	applied   []string
 	syncs     []string       // Applications a sync operation was started on
+	patched   []string       // the merge patches of a spec, "<name> <spec>"
 	lastOp    map[string]any // the operation of the last one
 	onSync    func(name string)
-	writes    []string // every request of the service account that is not a GET or an access review
-	tokens    []string // TokenRequest tokens, with ttls the seconds each was asked for
+	onRefresh func(name string, app map[string]any) // a refresh was asked for on an Application, under mu
+	onRead    func(path string)                     // observes object GETs under mu
+	writes    []string                              // every request of the service account that is not a GET or an access review
+	tokens    []string                              // TokenRequest tokens, with ttls the seconds each was asked for
 	ttls      []float64
 	grant     time.Duration // when set, the life every TokenRequest token gets instead of the one asked for
 	uids      int
@@ -828,7 +895,8 @@ type fakeSeed struct {
 	argo     func(app map[string]any) map[string]map[string]any
 	tracked  map[string]map[string]bool // per Application: every path a sync of it wrote
 	rendered map[string]map[string]bool // per Application: the paths of its last render
-	// refuse answers "DELETE <path>" with the denial for as long as it is listed: an admission webhook.
+	// refuse denies matching DELETE and PVC POST requests for as long as they are listed.
+	// A denied PVC POST is recorded in writes; a denied DELETE returns before recording.
 	refuse map[string]denial
 }
 
@@ -1202,6 +1270,8 @@ func (f *fakeSeed) object(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	if r.Method != http.MethodGet {
 		f.writes = append(f.writes, r.Method+" "+path)
+	} else if f.onRead != nil {
+		f.onRead(path)
 	}
 	switch {
 	case strings.HasPrefix(path, "/apis/cilium.io/") && f.objs["/apis/apiextensions.k8s.io/v1/customresourcedefinitions/ciliumnetworkpolicies.cilium.io"] == nil &&
@@ -1211,19 +1281,30 @@ func (f *fakeSeed) object(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, `{"message":"the server could not find the requested resource"}`)
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/persistentvolumeclaims"):
+		if d, ok := f.refuse[r.Method+" "+path]; ok {
+			w.WriteHeader(d.status)
+			answer(map[string]any{"message": d.message})
+			return
+		}
 		// CreateStoreClaim: a strict 201 with the pending claim the request asked for.
 		ns := strings.Split(strings.TrimPrefix(path, "/api/v1/namespaces/"), "/")[0]
+		name := str(body, "metadata", "name")
+		if f.objs[path+"/"+name] != nil {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
 		f.uids++
 		uid := fmt.Sprintf("%08x-%04x-4%03x-8%03x-%012x", f.uids, f.uids, f.uids&0xfff, f.uids&0xfff, f.uids)
 		ann := dig(body, "metadata", "annotations")
 		obj := map[string]any{
 			"apiVersion": "v1", "kind": "PersistentVolumeClaim",
-			"metadata": map[string]any{"name": str(body, "metadata", "name"), "namespace": ns, "uid": uid, "resourceVersion": "rv-claim-" + uid, "annotations": ann},
+			"metadata": map[string]any{"name": name, "namespace": ns, "uid": uid, "resourceVersion": "rv-claim-" + uid, "annotations": ann},
 			"spec":     dig(body, "spec"), "status": map[string]any{"phase": "Pending"},
 		}
 		w.Header().Set("Content-Type", "application/json")
+		f.objs[path+"/"+name] = obj
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(obj)
+		answer(obj)
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/token"):
 		token := fmt.Sprintf("requested-token-%d-0123456789", len(f.tokens)+1)
 		secs, _ := dig(body, "spec", "expirationSeconds").(float64)
@@ -1239,12 +1320,29 @@ func (f *fakeSeed) object(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		if d, ok := f.refuse["PATCH "+path]; ok {
+			w.WriteHeader(d.status)
+			answer(map[string]any{"message": d.message})
+			return
+		}
 		if add, ok := dig(body, "metadata", "annotations").(map[string]any); ok { // annotations are merged, as the API server does
 			m := cur["metadata"].(map[string]any)
 			if m["annotations"] == nil {
 				m["annotations"] = map[string]any{}
 			}
 			maps.Copy(m["annotations"].(map[string]any), add)
+		}
+		if name := path[strings.LastIndex(path, "/")+1:]; f.onRefresh != nil && str(body, "metadata", "annotations", refreshAnnotation) != "" {
+			f.onRefresh(name, cur)
+		}
+		if spec, ok := body["spec"].(map[string]any); ok { // an Application's values: ArgoCD then syncs the new source
+			cur["spec"] = mergePatch(cur["spec"], spec)
+			if name := str(cur, "metadata", "name"); strings.HasPrefix(path, appsPath) && !f.unsynced[name] {
+				source := dig(cur, "spec", "source")
+				cur["status"] = map[string]any{"health": map[string]any{"status": "Healthy"}, "sync": map[string]any{"status": "Synced", "comparedTo": map[string]any{"source": source}},
+					"operationState": map[string]any{"phase": "Succeeded", "syncResult": map[string]any{"source": source}}, "resources": dig(cur, "status", "resources")}
+			}
+			f.patched = append(f.patched, path[strings.LastIndex(path, "/")+1:]+" "+jsonOf(spec))
 		}
 		if body["operation"] != nil { // ArgoCD takes the operation off the Application as it starts it
 			name := path[strings.LastIndex(path, "/")+1:]
@@ -1308,7 +1406,7 @@ func (f *fakeSeed) object(w http.ResponseWriter, r *http.Request) {
 		}
 		if body["kind"] == "Application" && !f.unsynced[name] {
 			source := dig(body, "spec", "source")
-			status := map[string]any{"health": map[string]any{"status": "Healthy"}, "operationState": map[string]any{"phase": "Succeeded"},
+			status := map[string]any{"health": map[string]any{"status": "Healthy"}, "operationState": map[string]any{"phase": "Succeeded", "syncResult": map[string]any{"source": source}},
 				"sync": map[string]any{"status": "Synced", "comparedTo": map[string]any{"source": source}}}
 			if res, ok := f.resources[name]; ok {
 				status["resources"] = res
@@ -1353,11 +1451,33 @@ func (f *fakeSeed) object(w http.ResponseWriter, r *http.Request) {
 		for _, k := range keys {
 			items = append(items, f.objs[k])
 		}
-		answer(map[string]any{"items": items})
+		page := map[string]any{}
+		maps.Copy(page, f.listEnvelopes[path])
+		page["items"] = items
+		answer(page)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, `{"message":"not found"}`)
 	}
+}
+
+// mergePatch is RFC 7396: maps merge, null deletes, anything else replaces. A new value: the fakes share maps.
+func mergePatch(to any, patch map[string]any) map[string]any {
+	old, _ := to.(map[string]any)
+	out := maps.Clone(old)
+	if out == nil {
+		out = map[string]any{}
+	}
+	for k, v := range patch {
+		if m, ok := v.(map[string]any); ok {
+			out[k] = mergePatch(out[k], m)
+		} else if v == nil {
+			delete(out, k)
+		} else {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // isCollection tells /api/v1/nodes and /apis/g/v/namespaces/ns/plural from the path of one object.
@@ -1372,9 +1492,10 @@ func isCollection(path string) bool {
 
 // matches is a label selector of "k=v" and "k" terms.
 func matches(obj map[string]any, selector string) bool {
+	labels, _ := dig(obj, "metadata", "labels").(map[string]any)
 	for _, term := range strings.FieldsFunc(selector, func(r rune) bool { return r == ',' }) {
 		k, v, eq := strings.Cut(term, "=")
-		got, has := dig(obj, "metadata", "labels").(map[string]any)[k]
+		got, has := labels[k]
 		if !has || (eq && got != v) {
 			return false
 		}

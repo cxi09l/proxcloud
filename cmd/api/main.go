@@ -77,6 +77,8 @@ import (
 	"github.com/mutex-solutions/proxcloud/internal/registrypins"
 	"github.com/mutex-solutions/proxcloud/internal/server"
 	"github.com/mutex-solutions/proxcloud/internal/templateupdates"
+	"github.com/mutex-solutions/proxcloud/internal/updatecheck"
+	"github.com/mutex-solutions/proxcloud/internal/version"
 	"github.com/mutex-solutions/proxcloud/pkg/auth"
 	"github.com/mutex-solutions/proxcloud/pkg/certfile"
 	"github.com/mutex-solutions/proxcloud/pkg/httpx"
@@ -89,6 +91,14 @@ func main() {
 			fmt.Fprintln(os.Stderr, "admin-key:", err)
 			os.Exit(1)
 		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "version" {
+		fmt.Println(version.String())
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "update-check" {
+		updatecheck.Describe(os.Stdout)
 		return
 	}
 	if err := run(); err != nil {
@@ -111,7 +121,7 @@ func run() error {
 		log.Warn("operators sign in to the customer realm (PROXCLOUD_AUTH_ALLOW_SHARED_REALM): development only, " +
 			"every account of that realm can reach the operator console")
 	}
-	log.Info("starting proxcloud-api (go)",
+	log.Info("starting proxcloud-api (go)", "version", version.String(),
 		"appPort", cfg.Server.Port, "mgmtPort", cfg.Management.Port,
 		"durableJobs", "postgres-primary")
 
@@ -406,6 +416,13 @@ func run() error {
 			}
 			return known, nil
 		}
+		// What an SDN apply is held back for (pve/applyguard.go). Read also with the platform switched off: what it
+		// installed still runs.
+		s.ApplyGuardOff = es.PVENetworkConfig().ApplyGuardOff
+		s.LegBridges = platformlife.NewStore(pg, enc).LegBridges
+		s.PendingVMs = func(ctx context.Context) (func([]pve.ClusterResource) []pve.ClusterResource, error) {
+			return projectH.PendingVMs(ctx, es)
+		}
 		return s, nil
 	}
 	projectH.SetProxmox(pveWithHolderLock)
@@ -440,14 +457,15 @@ func run() error {
 		if err != nil {
 			return fmt.Errorf("csi gateway ca: %w", err)
 		}
-		csiGateway.Endpoint = csigw.Endpoint{URL: cfg.CSIGateway.URL, CA: string(ca)}
+		csiGateway.Endpoint = csigw.Endpoint{URL: cfg.CSIGateway.URL, CA: string(ca), CertFile: cfg.CSIGateway.TLSCert}
 	}
+	csiGateway.Tokens = &csigw.Tokens{Reg: csiStore, Endpoint: csiGateway.Endpoint, Provider: esSvc.Get, Save: esSvc.SetPVECSIGatewayToken, Started: time.Now()}
 	projectH.SetCSIGateway(csiGateway)
 	// Load balancers of clusters' Services: the credentials and states always (a release revokes and deletes what a
 	// cluster has), the call itself on the gateway listener below.
 	lbStore := lbgw.NewStore(pg)
 	projectH.SetLBGateway(lbStore)
-	kamajiFactory := project.KamajiFactory(esSvc, cloudRepo, func(es *externalservice.ExternalService) (*pve.Service, error) {
+	newKamaji := project.KamajiFactory(esSvc, cloudRepo, func(es *externalservice.ExternalService) (*pve.Service, error) {
 		s, err := pve.NewService(es.PVEConfig(), es.ID, es.PVEPoolPrefix())
 		if err != nil {
 			return nil, err
@@ -455,6 +473,17 @@ func run() error {
 		s.FirewallLock = lock.New(pg).Hold // a cluster's release deletes its security group
 		return s, nil
 	}, publicIPRepo, csiGateway, projectH.LBReleaseCluster, cfg.CSIGateway.LBControllerImage, lock.New(pg).Hold)
+	kamajiFactory := func(es *externalservice.ExternalService) (*kamaji.Service, error) {
+		ks, err := newKamaji(es)
+		if err == nil {
+			// An autoscaler a suspension paused runs again only for a project that is enabled by then.
+			ks.ProjectEnabled = func(ctx context.Context, projectID string) (bool, error) {
+				p, err := projectRepo.FindByID(ctx, projectID)
+				return p != nil && p.IsEnabled(), err
+			}
+		}
+		return ks, err
+	}
 	projectH.SetKamaji(kamajiFactory)
 	projectH.SetSeeds(project.NewSeedRepo(pg, enc))
 
@@ -471,6 +500,7 @@ func run() error {
 		log.Error("projectInvite TTL index", "err", err)
 	}
 	inviteRepo.SetInviteCanceler(mailOutbox) // keyless and producer-independent
+	projectH.SetInviteCleanup(inviteRepo.DeleteForProject)
 	inviteH := projectinvite.NewHandler(inviteRepo, users, projectSvc, orgRepo, auditSvc, mailSvc, cfg.Self.UIBaseURL)
 	orgH.SetInviteMail(mailSvc, cfg.Self.UIBaseURL)
 	if cfg.Mail.ProjectInviteOutboxEnabled {
@@ -598,6 +628,10 @@ func run() error {
 			return nil, err
 		}
 		return rep, err
+	})
+	adminH.SetBlockVolumes(csiGateway.Tokens)
+	adminH.SetBlockVolumesEnabler(func(ctx context.Context, es *externalservice.ExternalService, ks *kamaji.Service, clusterID string, dryRun, makeDefault, skipClusterCheck bool) (any, error) {
+		return projectH.EnableClusterBlockVolumes(ctx, es, ks, clusterID, project.BlockVolumesOptions{DryRun: dryRun, MakeDefault: makeDefault, SkipClusterCheck: skipClusterCheck})
 	})
 	adminH.SetLBEnabler(projectH.EnableClusterLB)
 	adminH.SetLBViewer(projectH.ClusterLBView)
@@ -747,7 +781,7 @@ func run() error {
 	suspensionJob.SetNotifier(mailSvc)
 	suspensionJob.SetAudit(auditSvc) // writes a system audit trail for CREATE/NOTIFY/SUSPEND/UNSUSPEND
 	cloudSuspender := billingCloudSuspender{orgs: orgRepo, projects: projectRepo, cloud: cloudRepo, services: esSvc, log: log, allowsEnabled: projectSvc.BillingAllowsEnabled,
-		deleteSandboxes: projectH.DeleteProjectSandboxes}
+		deleteSandboxes: projectH.DeleteProjectSandboxes, kamajiFor: kamajiFactory}
 	suspensionJob.SetCloudSuspender(cloudSuspender)
 	// ActivationService (billing/activation): the DIRECT activate/suspend/resume driven by
 	// the admin status transitions + the public Admin API. Activating a profile provisions
@@ -887,6 +921,7 @@ func run() error {
 		},
 	})
 	adminAPIH.SetActivation(activationSvc)
+	adminAPIH.SetDeleteProject(projectSvc.DeleteNowIdempotent)
 	adminAPIH.SetBootstrapProject(func(ctx context.Context, projectID string) error {
 		p, err := projectSvc.GetProjectByID(ctx, projectID)
 		if err != nil {
@@ -1054,6 +1089,22 @@ func run() error {
 	scDone := make(chan struct{})
 	go func() { defer close(scDone); scRunner.Run(scCtx) }()
 	defer stopSC() // the shutdown below waits for it; an error return does not
+	// A Proxmox power action answers when Proxmox accepts the task (cloud_server_power_job.go); this runner follows the
+	// task to its end and writes a failure on the server's row. Always on; at a stop a look is cut at its lease and the
+	// next process takes the job.
+	projectH.SetServerPowerJobs(jobStore)
+	pwRunner := &project.ServerPowerRunner{Jobs: jobStore, Handler: projectH, Workers: 4, Poll: cfg.Jobs.PollInterval, Log: log}
+	pwCtx, stopPW := context.WithCancel(ctx)
+	pwDone := make(chan struct{})
+	go func() { defer close(pwDone); pwRunner.Run(pwCtx) }()
+	defer func() {
+		stopPW()
+		select {
+		case <-pwDone:
+		case <-time.After(cfg.Server.ShutdownGrace):
+			log.Warn("shutdown: power task runner did not return; its jobs resume elsewhere")
+		}
+	}()
 	// GHCR template updates (docs/template-updates.md): discovery always; the VM import runner only
 	// when PROXCLOUD_TEMPLATE_UPDATES_VM_ENABLED=true. Every GitHub call uses the GitHub
 	// integration's token (decrypted per call, never logged).
@@ -1068,21 +1119,7 @@ func run() error {
 	// The signed VM catalog reader (docs/template-updates.md): read-only in v0.15.2. The mode is
 	// read once at start; "off" builds no reader and issues no catalog request at all. A bad mirror
 	// host (PROXCLOUD_TEMPLATE_UPDATES_CATALOG_REGISTRY) is a start error, like the mode or the pin.
-	if reader, err := templateupdates.NewCatalogReader(templateupdates.CatalogConfig{
-		Mode: cfg.Jobs.TemplateUpdatesCatalogMode, Digest: cfg.Jobs.TemplateUpdatesCatalogDigest,
-		Registry: cfg.Jobs.TemplateUpdatesCatalogRegistry, DB: pg,
-		Audit: func(st templateupdates.CatalogStatus) {
-			ev := audit.SystemEvent()
-			ev.Action, ev.ResourceType, ev.ResourceID = audit.ActionCreate, "TEMPLATE_CATALOG", "v1"
-			ev.ResourceDisplayName = "VM catalog refused"
-			ev.Outcome = audit.OutcomeFailure
-			ev.Changes = []audit.PropertyChange{{Field: "refusal", NewValue: st.Refusal}}
-			if st.Alert != "" { // equivocation/downgrade: a tamper/rollback alarm, filterable apart
-				ev.Changes = append(ev.Changes, audit.PropertyChange{Field: "alert", NewValue: st.Alert})
-			}
-			auditSvc.LogAsync(ev)
-		},
-	}); err != nil {
+	if reader, err := templateupdates.NewCatalogReader(templateCatalogConfig(cfg, pg, auditSvc.LogAsync)); err != nil {
 		return fmt.Errorf("template update catalog: %w", err)
 	} else if reader != nil {
 		tuSvc.Catalog = reader
@@ -1095,6 +1132,7 @@ func run() error {
 		reader.Run(readerCtx)
 		defer func() { stopCatalog(); <-reader.Done() }() // cancel, then join the worker
 	}
+	defer startUpdateCheck(ctx, pg, cfg, sched, adminH, log)()
 	// Create the receipt, smoke, blocklist and sandbox receipt tables up front: the enqueues read them
 	// inside their transaction (no auto-create there).
 	if err := tuSvc.Receipts.Ensure(ctx); err != nil {
@@ -1134,7 +1172,7 @@ func run() error {
 			log.Error("platform: the sandbox providers of switched-off sandboxes could not be checked; the next start tries again", "err", err)
 		}
 		sdnLock := func(ctx context.Context) (func(), bool, error) {
-			return lock.New(pg).Wait(ctx, project.SDNApplyLockName, project.SDNApplyMaxFor, 30*time.Second)
+			return lock.New(pg).Hold(ctx, project.SDNApplyLockName, project.SDNApplyMaxFor, 30*time.Second)
 		}
 		adminH.SetPlatformSDNLock(sdnLock)
 		// The sync writes a provider's isolation rules without a project only where an installation is saved.
@@ -1150,12 +1188,14 @@ func run() error {
 				Jobs: jobStore, State: platformStore, CertificateKeys: blobKeys, Log: log, Preflight: adminH.PlatformPreflight, SkipRolloutGate: cfg.Jobs.PlatformSkipRolloutGate,
 				Imports:  platformlife.TemplateUpdates{Service: tuSvc},
 				Register: adminH.PlatformRegister, Disable: adminH.PlatformDisable, Attach: adminH.PlatformAttach,
-				SandboxSite: adminH.PlatformSandboxSite,
+				SandboxSite: adminH.PlatformSandboxSite, BlockVolumes: adminH.PlatformBlockVolumes,
 				// The wake token of a platform's functions on its sandbox provider (FunctionsExist and EndFunctions:
 				// wireFunctionRecords below).
 				FunctionWakeToken: adminH.PlatformFunctionWakeToken,
 				SandboxOff:        adminH.PlatformSandboxOffRun,
 				SDNLock:           sdnLock,
+				PlaceLock:         projectH.PlaceLock,
+				Capacity:          adminH.PlatformCapacity,
 				Provider: func(ctx context.Context, id string) (*externalservice.ExternalService, error) {
 					es, err := esSvc.Get(ctx, id)
 					if errors.Is(err, externalservice.ErrNotFound) {
@@ -1580,7 +1620,7 @@ func run() error {
 		health.Checker{Name: "durableJobsPrimary", Check: func(ctx context.Context) error { return pgdoc.RequirePrimary(ctx, pg.Pool) }})
 	// The probes reach the management port; liveness asks the API port too, so an API that stopped answering is
 	// restarted. A static route: no database, no authentication.
-	h.Live(health.Checker{Name: "api", Check: health.Answers(fmt.Sprintf("http://127.0.0.1:%d/openapi.json", cfg.Server.Port))})
+	h.Live(health.Checker{Name: "api", Check: health.Answers(fmt.Sprintf("http://127.0.0.1:%d/livez", cfg.Server.Port))})
 
 	// CORS allowed origins for the browser FE → api cross-origin calls (the UI + admin SPAs run
 	// on different subdomains). Derived from the self UI/admin URLs (origin only — strip path) +
@@ -1740,6 +1780,32 @@ func run() error {
 	return nil
 }
 
+// startUpdateCheck runs the daily update check (docs/update-check.md) and returns its stop. It never stops the start:
+// without its table there is no request, and the console has no switch to show.
+func startUpdateCheck(ctx context.Context, pg *pgdoc.DB, cfg *config.Config, sched *scheduler.Scheduler, adminH *admin.Handler, log *slog.Logger) func() {
+	uc := updatecheck.New(pg, cfg.UpdateCheck.Mode, cfg.UpdateCheck.Method, log)
+	err := uc.Ensure(ctx)
+	var st updatecheck.Status
+	if err == nil {
+		st, err = uc.Status(ctx)
+	}
+	if err != nil {
+		log.Warn("update check: off, its state could not be read", "err", err)
+		return func() {}
+	}
+	if st.State == updatecheck.StateOn {
+		log.Info("update check: on, once a day; turn it off in the admin console (System, Platform) or with PROXCLOUD_UPDATE_CHECK=off",
+			"noRequestBefore", st.NextAt, "docs", "docs/update-check.md")
+	} else {
+		log.Info("update check: nothing is sent", "state", st.State)
+	}
+	adminH.SetUpdateCheck(uc)
+	ucCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); uc.Run(ucCtx, sched, lock.New(pg).Now) }()
+	return func() { stop(); <-done }
+}
+
 // schedulerDrain is how long running scheduled jobs get to finish at shutdown before they are cancelled.
 const schedulerDrain = 30 * time.Second
 
@@ -1869,6 +1935,9 @@ func registerJobs(sched *scheduler.Scheduler, billingProvider string, chargeDisp
 		{Name: "functionReaper", Spec: scheduler.FunctionReaperSpec, AtMostFor: 5 * time.Minute, AtLeastFor: 10 * time.Second, Fn: sandboxes.ReapFunctions},
 		// Functions: rollouts whose poller died, records against rows and the cluster, starts that serve nothing.
 		{Name: "functionDeploySync", Spec: scheduler.FunctionDeploySyncSpec, AtMostFor: 10 * time.Minute, AtLeastFor: 20 * time.Second, Fn: sandboxes.SyncFunctionDeployments},
+		// Functions that follow an image tag (no route sets one yet: a run is then one query). A run takes up work for
+		// a minute at most; the rest of the lock's time is for the rollout it is in.
+		{Name: "functionFollow", Spec: scheduler.FunctionFollowSpec, AtMostFor: 5 * time.Minute, AtLeastFor: 10 * time.Second, Fn: sandboxes.NewFunctionFollowScan(function.NewRegistryResolver()).Run},
 		// Unreferenced template images (off unless a sandbox provider sets registryPrune).
 		{Name: "sandboxRegistryPrune", Spec: scheduler.SandboxRegistryPruneSpec, AtMostFor: 30 * time.Minute, AtLeastFor: 5 * time.Minute, Fn: sandboxes.PruneSandboxRegistry},
 		{Name: "pveTaskPoll", Spec: scheduler.PVETaskPollSpec, AtMostFor: time.Minute, AtLeastFor: 10 * time.Second, Fn: func(ctx context.Context) {
@@ -1963,6 +2032,9 @@ type billingCloudSuspender struct {
 	// deleteSandboxes ends a project's running sandboxes (D9: a suspension deletes them, keeps snapshots, and a resume
 	// brings none back). Nil: sandboxes are left alone.
 	deleteSandboxes func(ctx context.Context, p *project.Project) (int, error)
+	// kamajiFor reaches the project's Kubernetes clusters, whose autoscalers a suspension stops before it pauses the
+	// workers. Nil: they are left alone.
+	kamajiFor func(*externalservice.ExternalService) (*kamaji.Service, error)
 }
 
 func (s billingCloudSuspender) SuspendBillingProfileClouds(ctx context.Context, bpID string) error {
@@ -2072,6 +2144,9 @@ func (s billingCloudSuspender) pauseProjectServers(ctx context.Context, p *proje
 			s.log.Info("suspender: sandboxes deleted", "project", p.ID, "deleted", n)
 		}
 	}
+	if pause {
+		s.pauseAutoscalers(ctx, p)
+	}
 	for _, serviceID := range p.ServiceIDs() {
 		es, err := s.services.Get(ctx, serviceID)
 		if err != nil || es == nil || es.Type != externalservice.TypeCloud || !es.IsProxmox() {
@@ -2113,6 +2188,29 @@ func (s billingCloudSuspender) pauseProjectServers(ctx context.Context, p *proje
 			if err != nil {
 				s.log.Error("suspender: server action", "server", servers[si].ExternalID, "pause", pause, "err", err)
 			}
+		}
+	}
+}
+
+// pauseAutoscalers stops the autoscalers of the project's clusters, which would add billed machines for the pods of the
+// machines paused next. One that does not stop in time is logged and the machines are paused anyway: their pods go
+// Pending only after about five minutes, and the next walk tries it again (an operator's disable walks twice). The
+// resume does not start them: kamaji's sync does, once the project is enabled and its machines are ready.
+func (s billingCloudSuspender) pauseAutoscalers(ctx context.Context, p *project.Project) {
+	if s.kamajiFor == nil {
+		return
+	}
+	for _, serviceID := range p.ServiceIDs() {
+		es, err := s.services.Get(ctx, serviceID)
+		if err != nil || es == nil || !es.IsKamaji() {
+			continue
+		}
+		ks, err := s.kamajiFor(es)
+		if err == nil {
+			err = ks.PauseAutoscalers(ctx, p.ID)
+		}
+		if err != nil {
+			s.log.Error("suspender: autoscalers not stopped, the servers are paused anyway", "project", p.ID, "service", serviceID, "err", err)
 		}
 	}
 }
@@ -2245,6 +2343,25 @@ type functionRecords interface {
 func wireFunctionRecords(r *platformlife.Runner, setAdmin func(exist func(context.Context, string) (bool, error), forget func()), fns functionRecords) {
 	r.FunctionsExist, r.EndFunctions = fns.FunctionsExist, fns.EndFunctions
 	setAdmin(fns.FunctionsExist, fns.ForgetFunctionTokens)
+}
+
+// templateCatalogConfig is what the environment gives the signed VM catalog reader, with the audit of a refused refresh.
+func templateCatalogConfig(cfg *config.Config, pg *pgdoc.DB, log func(audit.AuditEvent)) templateupdates.CatalogConfig {
+	return templateupdates.CatalogConfig{
+		Mode: cfg.Jobs.TemplateUpdatesCatalogMode, Digest: cfg.Jobs.TemplateUpdatesCatalogDigest,
+		Registry: cfg.Jobs.TemplateUpdatesCatalogRegistry, DB: pg,
+		Audit: func(st templateupdates.CatalogStatus) {
+			ev := audit.SystemEvent()
+			ev.Action, ev.ResourceType, ev.ResourceID = audit.ActionCreate, "TEMPLATE_CATALOG", "v1"
+			ev.ResourceDisplayName = "VM catalog refused"
+			ev.Outcome = audit.OutcomeFailure
+			ev.Changes = []audit.PropertyChange{{Field: "refusal", NewValue: st.Refusal}}
+			if st.Alert != "" { // equivocation/downgrade: a tamper/rollback alarm, filterable apart
+				ev.Changes = append(ev.Changes, audit.PropertyChange{Field: "alert", NewValue: st.Alert})
+			}
+			log(ev)
+		},
+	}
 }
 
 // billingRegistry is the charge job's registry: the billing provider of each cloud row type that is billed.

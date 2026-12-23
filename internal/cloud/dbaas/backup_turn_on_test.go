@@ -138,7 +138,73 @@ func TestPlatformBackupTurnedOnForOlderDatabase(t *testing.T) {
 	}
 }
 
-// Turning backups on never moves a database from another store and never wires another engine.
+// Every engine the store takes is offered the same: turned on, an older database equals a new one of its engine.
+func TestPlatformBackupTurnedOnEveryEngine(t *testing.T) {
+	on := BackupSpec{Enabled: true, Schedule: DefaultBackupSchedule}
+	for _, item := range backupEngines {
+		t.Run(item[0]+"/"+item[1], func(t *testing.T) {
+			api, spec := newFakeAPI(), testSpec(item[0], item[1])
+			svc := olderDatabase(t, api, spec)
+			if block := syncedBackup(t, svc, spec); !reflect.DeepEqual(block, map[string]any{"policy": svc.cfg.BackupPolicy(), "enabled": false}) {
+				t.Fatalf("not offered backups: %v", block)
+			}
+			if err := svc.SetBackup(t.Context(), spec.ProjectID, spec.ID, on); err != nil {
+				t.Fatal(err)
+			}
+			got := api.apps[key(svc.cfg.ArgoNamespace, spec.ID)]
+			want := BuildApplication(svc.cfg, spec, "svc", svc.cfg.ChartVersion, BuildValues(svc.cfg, spec))
+			for _, path := range [][]string{{"metadata", "annotations"}, {"spec"}} {
+				if g, w := asJSON(t, map[string]any{"v": dig(got, path...)}), asJSON(t, map[string]any{"v": dig(want, path...)}); g != w {
+					t.Fatalf("%v differs from a new database's:\n%s\n%s", path, g, w)
+				}
+			}
+			if api.secretData[key(NamespaceFor(spec.ProjectID), BackupSecretName(spec.ID))] == nil || !fenceAdmitsStore(t, api, spec.ProjectID) {
+				t.Fatal("no credentials, or the fence keeps the store out")
+			}
+			if block := syncedBackup(t, svc, spec); block["policy"] != svc.cfg.BackupPolicy() || block["enabled"] != true {
+				t.Fatalf("not reported as on: %v", block)
+			}
+		})
+	}
+	// An engine without a backup mechanism is never wired.
+	api, spec := newFakeAPI(), testSpec(EngineOpenSearch, "3.3.0")
+	svc := olderDatabase(t, api, spec)
+	api.ops = nil
+	if err := svc.SetBackup(t.Context(), spec.ProjectID, spec.ID, on); !errors.Is(err, ErrBackupConflict) || len(api.ops) != 0 {
+		t.Fatalf("an engine without backups was wired: %v, %v", err, api.ops)
+	}
+}
+
+// The restart that adds the sidecar brings postgresql and ferretdb to the provider's chart, whose first backup waits for
+// that restart. The other engines keep their pin (a newer chart can restart them), and no pin goes back.
+func TestPlatformBackupTurnOnChartPin(t *testing.T) {
+	for _, tc := range []struct{ engine, version, pin, provider, want string }{
+		{EnginePostgreSQL, "17", "0.5.3", "0.6.1", "0.6.1"},
+		{EngineFerretDB, "2.7", "0.5.3", "0.6.1", "0.6.1"},
+		{EnginePostgreSQL, "17", "0.6.2", "0.6.1", "0.6.2"},
+		{EngineMariaDB, "11.8", "0.5.3", "0.6.1", "0.5.3"},
+		{EngineMySQL, "8.4", "0.5.3", "0.6.1", "0.5.3"},
+	} {
+		api, spec := newFakeAPI(), testSpec(tc.engine, tc.version)
+		svc := olderDatabase(t, api, spec)
+		svc.cfg.ChartVersion = tc.provider
+		pin := func() map[string]any {
+			return dig(api.apps[key(svc.cfg.ArgoNamespace, spec.ID)], "spec", "source").(map[string]any)
+		}
+		pin()["targetRevision"] = tc.pin
+		for range 2 { // turned on, then a schedule change of a wired database
+			if err := svc.SetBackup(t.Context(), spec.ProjectID, spec.ID, BackupSpec{Enabled: true, Schedule: DefaultBackupSchedule}); err != nil {
+				t.Fatal(err)
+			}
+			if got := pin()["targetRevision"]; got != tc.want {
+				t.Errorf("%s from %s with %s offered: %v, want %s", tc.engine, tc.pin, tc.provider, got, tc.want)
+			}
+			svc.cfg.ChartVersion = "0.9.0"
+		}
+	}
+}
+
+// Turning backups on never moves a database from another store and never wires another Application.
 func TestPlatformBackupTurnOnRefusesOthers(t *testing.T) {
 	for _, fault := range []string{"operator store", "disabled block", "null block", "unknown marker", "other engine", "other chart", "other version"} {
 		t.Run(fault, func(t *testing.T) {
@@ -184,19 +250,18 @@ func TestPlatformBackupTurnOnRefusesOthers(t *testing.T) {
 	}
 }
 
-// A provider that offers another engine keeps working when the platform's
-// backup block arrives; the store takes its PostgreSQL databases only.
+// A provider that offers other engines keeps working when the platform's
+// backup block arrives; the store takes every engine that has backups.
 func TestPlatformBackupMixedProvider(t *testing.T) {
 	cfg, api := platformRetentionFixture(), newFakeAPI()
-	cfg.Engines[EngineMariaDB] = testConfig().Engines[EngineMariaDB]
 	if err := cfg.Validate(); err != nil || cfg.BackupPolicy() != platformBackupPolicy {
-		t.Fatalf("a second engine disabled the provider: policy=%q err=%v", cfg.BackupPolicy(), err)
+		t.Fatalf("another engine disabled the provider: policy=%q err=%v", cfg.BackupPolicy(), err)
 	}
 	svc := NewWithAPI(api, cfg, "svc")
 	for _, tc := range []struct {
 		engine, version, id string
 		backed              bool
-	}{{EnginePostgreSQL, "17", "pc-d-0000000a", true}, {EngineMariaDB, "11.8", "pc-d-0000000b", false}} {
+	}{{EnginePostgreSQL, "17", "pc-d-0000000a", true}, {EngineMariaDB, "11.8", "pc-d-0000000b", true}, {EngineOpenSearch, "3.3.0", "pc-d-0000000d", false}} {
 		spec := testSpec(tc.engine, tc.version)
 		spec.ID = tc.id
 		if _, err := svc.CreateDatabase(t.Context(), spec); err != nil {

@@ -395,6 +395,29 @@ func TestChartBarmanRecoverySource(t *testing.T) {
 	}
 }
 
+// CloudNativePG waits 180 seconds for open connections by default, and starts a backup before the restart that adds its
+// sidecar unless the backup is applied after the Cluster is healthy again (chart 0.6.1).
+func TestChartPlannedRestartAndFirstBackup(t *testing.T) {
+	cfg := testConfig()
+	cfg.Backup = BackupConfig{Endpoint: "https://s3.example", Bucket: "b", AccessKey: "a", SecretKey: "s"}
+	for _, engine := range []string{EnginePostgreSQL, EngineFerretDB} {
+		values := BuildValues(cfg, chartSpec(engine, 1))
+		StampBackupRun(values, "20261222-010203")
+		got := map[string]any{}
+		for _, d := range renderChart(t, values) {
+			switch kind := digStr(d, "kind"); kind {
+			case "Cluster":
+				got[kind] = dig(d, "spec", "smartShutdownTimeout")
+			case "ObjectStore", "ScheduledBackup", "Backup":
+				got[kind] = digStr(d, "metadata", "annotations", "argocd.argoproj.io/sync-wave")
+			}
+		}
+		if want := (map[string]any{"Cluster": 5, "ObjectStore": "", "ScheduledBackup": "1", "Backup": "1"}); asJSON(t, got) != asJSON(t, want) {
+			t.Errorf("%s: %v, want %v", engine, got, want)
+		}
+	}
+}
+
 // A CloudNativePG Cluster of one instance carries no disruption budget (chart 0.5.2): its budget allows no eviction,
 // so a drain of its node would wait without limit. With more instances the budget stays (the key is absent).
 func TestChartSingleInstanceHasNoPDB(t *testing.T) {
@@ -412,6 +435,61 @@ func TestChartSingleInstanceHasNoPDB(t *testing.T) {
 			}
 			if !found {
 				t.Fatalf("%s: no CloudNativePG Cluster rendered", engine)
+			}
+		}
+	}
+}
+
+// A database that an eviction would stop keeps its machine when the node group shrinks (chart 0.6.2): one instance of
+// any engine, and every size of an engine whose operator makes no disruption budget (Percona's makes one only when
+// the CR asks for it, OpenSearch's only with nodePools[].pdb.enable). Each through the field the pinned operator copies
+// onto the database's pods; valkey's CRD has none. With more instances the other operators' budgets do it.
+func TestChartKeepsTheMachineOfAnUnprotectedDatabase(t *testing.T) {
+	const key = "cluster-autoscaler.kubernetes.io/safe-to-evict"
+	at := map[string][]string{ // the way to the pods' annotations in the object of podKind
+		EnginePostgreSQL: {"spec", "inheritedMetadata", "annotations"},
+		EngineFerretDB:   {"spec", "inheritedMetadata", "annotations"},
+		EngineMariaDB:    {"spec", "podMetadata", "annotations"},
+		EngineMySQL:      {"spec", "mysql", "annotations"},
+		EngineKafka:      {"spec", "template", "pod", "metadata", "annotations"},
+		EngineOpenSearch: {"spec", "nodePools", "annotations"},
+	}
+	always := map[string]bool{EngineMySQL: true, EngineOpenSearch: true}
+	for engine, kind := range podKind {
+		for _, instances := range []int{1, 3} {
+			for _, restarted := range []bool{false, true} {
+				values := BuildValues(testConfig(), chartSpec(engine, instances))
+				if restarted {
+					values["restartedAt"] = "2026-12-22T10:00:00Z"
+				}
+				docs := renderChart(t, values)
+				want := 0
+				if path := at[engine]; path != nil && (instances == 1 || always[engine]) {
+					want = 1
+					for _, d := range docs {
+						if d["kind"] != kind {
+							continue
+						}
+						var v any = d
+						for _, k := range path {
+							if l, ok := v.([]any); ok {
+								v = l[0]
+							}
+							m, _ := v.(map[string]any)
+							v = m[k]
+						}
+						annotations, _ := v.(map[string]any)
+						if annotations[key] != "false" { // the string: a boolean is no annotation value
+							t.Errorf("%s with %d instances: %v at %v", engine, instances, annotations, path)
+						}
+						if restarted && engine == EngineMariaDB && annotations["kubectl.kubernetes.io/restartedAt"] != "2026-12-22T10:00:00Z" {
+							t.Errorf("mariadb with %d instances lost its restart annotation: %v", instances, annotations)
+						}
+					}
+				}
+				if got := strings.Count(asJSON(t, docs), key); got != want {
+					t.Errorf("%s with %d instances: %d objects carry the annotation, want %d", engine, instances, got, want)
+				}
 			}
 		}
 	}

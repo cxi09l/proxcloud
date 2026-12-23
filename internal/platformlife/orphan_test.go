@@ -261,10 +261,10 @@ func TestMoveCarriesARollUnderALaterBOM(t *testing.T) {
 }
 
 // The same with the files this build carries: an installation on 0.10.0 that stands after the first unit of the
-// replacement toward a kept BOM with this build's Kubernetes pins (0.16.0-rc.1, 0.16.0 and 0.16.1). Under the
-// development BOM of the branch, which carries nothing, the Retry goes on to the kept one itself, which it can only do
-// while its file is kept; under a release BOM that moves cert-manager against 0.10.0 (the move from 0.10.0 also
-// replaces machines, so the pair gate refuses cert-manager's rows) it goes on the same way. A Retry is never refused.
+// replacement toward a kept BOM with this build's Kubernetes pins (0.16.0-rc.1, 0.16.0 and 0.16.1). Under the development BOM
+// of the branch, which carries nothing, the Retry goes on to the kept one itself, which it can only do while its file is
+// kept; under a release BOM that moves an allow-listed third-party chart against 0.10.0 (the move from 0.10.0 also
+// replaces machines, so the pair gate refuses those rows) it goes on the same way. A Retry is never refused.
 func TestRollTowardAKeptCandidateGoesOn(t *testing.T) {
 	cur, err := Current()
 	if err != nil {
@@ -296,7 +296,7 @@ func TestRollTowardAKeptCandidateGoesOn(t *testing.T) {
 		if err != nil || !up.Allowed || !up.InProgress || up.Confirm != "" || len(up.Blocking) != 0 {
 			t.Fatalf("0.10.0 in a roll toward %s: to %s, allowed %v, in progress %v, blocking %v, %v", mid.Release, to.Release, up != nil && up.Allowed, up != nil && up.InProgress, up, err)
 		}
-		itself := dev || slices.ContainsFunc(Classify(prev[i].BOM, cur.BOM), func(c PlanChange) bool { return c.Name == "cert-manager" && c.Blocking != "" })
+		itself := dev || slices.ContainsFunc(Classify(prev[i].BOM, cur.BOM), thirdPartyRefused)
 		if itself && (to.SHA256 != mid.SHA256 || up.Carried != nil) {
 			t.Errorf("0.10.0 in a roll toward %s under %s: to %s, carried %v, want %s itself", mid.Release, cur.Release, to.Release, up.Carried, mid.Release)
 		}
@@ -311,8 +311,8 @@ func TestRollTowardAKeptCandidateGoesOn(t *testing.T) {
 
 // The carry branch of TestRollTowardAKeptCandidateGoesOn, which no kept BOM exercises while none has this build's
 // Kubernetes pins (the last kept one on 1.36.6 is 0.15.3): a kept later BOM (0.16.0-rc.1, this build's pins kept in
-// place of 0.15.3-rc.1) and a release of this BOM (0.16.0) whose move from 0.10.0 moves no cert-manager row (0.10.0
-// here pins v1.21.3 already). An installation of 0.10.0 in a roll toward the kept later BOM is carried to this build.
+// place of 0.15.3-rc.1) and a release of this BOM (0.16.0) whose move from 0.10.0 moves no third-party chart (0.10.0
+// here pins this build's already). An installation of 0.10.0 in a roll toward the kept later BOM is carried to this build.
 func TestRollTowardALaterKeptBOMCarriesToThisBuild(t *testing.T) {
 	cur, err := Current()
 	if err != nil {
@@ -327,13 +327,7 @@ func TestRollTowardALaterKeptBOMCarriesToThisBuild(t *testing.T) {
 		t.Fatal("no previous BOM 0.10.0")
 	}
 	fromB := copyBOM(prev[i].BOM)
-	curCM := comp(t, cur.BOM, ClusterSeed, "cert-manager").Chart
-	for k := range fromB.Components {
-		if fromB.Components[k].Name == "cert-manager" {
-			fromB.Components[k].Chart = curCM
-			fromB.Components[k].UpgradeFrom = []string{"v1.20.2"}
-		}
-	}
+	takeThirdParty(fromB, cur.BOM)
 	from := Embedded{SHA256: prev[i].SHA256, BOM: fromB}
 	overridePrevious(t, "0.10.0", from)
 	midB := copyBOM(cur.BOM)
@@ -343,8 +337,8 @@ func TestRollTowardALaterKeptBOMCarriesToThisBuild(t *testing.T) {
 	release := Embedded{SHA256: "this-release", BOM: copyBOM(cur.BOM)}
 	release.Release = "0.16.0"
 	overrideCurrent(t, release)
-	if slices.ContainsFunc(Classify(from.BOM, release.BOM), func(c PlanChange) bool { return c.Name == "cert-manager" && c.Blocking != "" }) {
-		t.Fatal("the pair from 0.10.0 to this release blocks cert-manager; it is meant to move no cert-manager row")
+	if slices.ContainsFunc(Classify(from.BOM, release.BOM), thirdPartyRefused) {
+		t.Fatal("the pair from 0.10.0 to this release blocks a third-party chart; it is meant to move no allow-listed third-party row")
 	}
 	_, site, _ := newPlatform(t, RunApply).state.snapshot()
 	fromRef, midRef := refOf(from), refOf(mid)

@@ -1,15 +1,22 @@
 package dbaas
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/mutex-solutions/proxcloud/internal/cloud/kamajik8s"
+	"github.com/mutex-solutions/proxcloud/pkg/httpx"
 )
 
 // K8sAPI is the DB-cluster surface Service consumes — implemented by *kamajik8s.Client,
@@ -28,6 +35,7 @@ type K8sAPI interface {
 	DeleteSecret(ctx context.Context, ns, name string) error
 	ApplyApplication(ctx context.Context, app map[string]any) error
 	GetApplication(ctx context.Context, ns, name string) (map[string]any, error)
+	EndSync(ctx context.Context, ns, name, startedAt string) error
 	ListApplications(ctx context.Context, ns, labelSelector string) ([]map[string]any, error)
 	DeleteApplication(ctx context.Context, ns, name string) error
 	GetService(ctx context.Context, ns, name string) (map[string]any, error)
@@ -135,8 +143,10 @@ const kubeAPIServerPort = "6443"
 // operator calls; the instance-side sidecar talks to the API server and the store directly, so the database pods are
 // not known to call it. The rule is kept until the lab drill traces the path end to end (see the changelog fragment).
 // All else is dropped: kamaji-etcd, every kubelet, the PVE API, ArgoCD, the tenant store and the internet. A Cilium
-// policy, because a NetworkPolicy ipBlock cannot name the API server's node addresses on Cilium. Nothing else widens:
-// another engine, or backups to any other object store, needs its own rule first.
+// policy, because a NetworkPolicy ipBlock cannot name the API server's node addresses on Cilium. The store rule serves
+// the database pods and the backup and restore Jobs of every engine, which all run in this namespace. It does not cover
+// an operator that calls the store itself, from its own namespace: the store's ingress fence (StoreFencePolicy) refuses
+// the Percona operator, which checks every restore there. Backups to any other object store need their own rule first.
 func egressFencePolicy(projectID, serviceID string, cfg Config) map[string]any {
 	egress := []any{
 		map[string]any{"toEndpoints": []any{map[string]any{}}},
@@ -200,6 +210,15 @@ func (s *Service) CreateDatabase(ctx context.Context, spec DatabaseSpec) (map[st
 	if err := spec.Validate(s.cfg); err != nil {
 		return nil, err
 	}
+	if spec.Engine == EnginePostgreSQL && spec.RestoreFrom != nil {
+		base, err := s.restoreOSBase(ctx, spec.RestoreFrom.SourceID)
+		if err != nil {
+			return nil, err
+		}
+		from := *spec.RestoreFrom
+		from.OSBase = base
+		spec.RestoreFrom = &from
+	}
 	ns := NamespaceFor(spec.ProjectID)
 	if err := s.EnsureProjectNamespace(ctx, spec.ProjectID); err != nil {
 		return nil, fmt.Errorf("dbaas: ensure namespace: %w", err)
@@ -244,10 +263,34 @@ func (s *Service) CreateDatabase(ctx context.Context, spec DatabaseSpec) (map[st
 	return databaseData(app, &databaseSource{svc: s, projectID: spec.ProjectID, dbID: spec.ID}), nil
 }
 
+// restoreOSBase reads the OS base a restored database must run on: the source's (PostgresOSBase). Without the answer
+// nothing is created, because a guess could open the copy with another sort order.
+func (s *Service) restoreOSBase(ctx context.Context, sourceID string) (string, error) {
+	app, err := s.api.GetApplication(ctx, s.cfg.ArgoNamespace, sourceID)
+	if err != nil {
+		return "", fmt.Errorf("dbaas: read the source database: %w", err)
+	}
+	if app == nil {
+		return "", httpx.NewError(http.StatusConflict, http.StatusConflict, "restore: the source database is gone")
+	}
+	base := postgresOSBase(app)
+	if base != "" && !chartReadsOSBase(s.cfg.ChartVersion) {
+		return "", errChartWithoutOSBase
+	}
+	return base, nil
+}
+
+// errChartWithoutOSBase refuses to render a database on Debian 13 with a chart that only knows Debian 11 images.
+var errChartWithoutOSBase = httpx.NewError(http.StatusConflict, http.StatusConflict,
+	"the provider's database chart is older than this database's system image; pin database-cluster 0.6.0 or later first")
+
 // DeleteDatabase removes the database: Application delete only (the resources-finalizer
 // cascades the rendered chart, LB Service included). The marker secret deliberately STAYS —
 // FinalizeOrphans (sync-driven) reaps it and the auth secret once the cascade has finished.
 // Idempotent; ownership-guarded like kamaji.
+//
+// ArgoCD starts the cascade only once no sync runs, and the first sync of a database that never gets healthy does not
+// end by itself (backups wait in a later sync wave), so a running one is ended.
 func (s *Service) DeleteDatabase(ctx context.Context, projectID, dbID string) error {
 	app, err := s.api.GetApplication(ctx, s.cfg.ArgoNamespace, dbID)
 	if err != nil {
@@ -260,8 +303,20 @@ func (s *Service) DeleteDatabase(ctx context.Context, projectID, dbID string) er
 		if err := s.api.DeleteApplication(ctx, s.cfg.ArgoNamespace, dbID); err != nil {
 			return fmt.Errorf("dbaas: delete application: %w", err)
 		}
+		s.endSync(ctx, app, dbID)
 	}
 	return nil
+}
+
+// endSync ends the sync that app, as it was read, still runs. The caller's own write is stored by then, so a failure is
+// not the caller's: a change then waits for that sync, and a delete is tried again by the orphan sweep.
+func (s *Service) endSync(ctx context.Context, app map[string]any, dbID string) {
+	if digStr(app, "status", "operationState", "phase") != "Running" {
+		return
+	}
+	if err := s.api.EndSync(ctx, s.cfg.ArgoNamespace, dbID, digStr(app, "status", "operationState", "startedAt")); err != nil {
+		slog.WarnContext(ctx, "dbaas: the running sync was not ended, the change or the delete waits for it", "database", dbID, "error", err)
+	}
 }
 
 // FinalizeOrphans completes asynchronous database deletions for ONE project (teardown + tests);
@@ -331,7 +386,8 @@ func (s *Service) finalizeNamespace(ctx context.Context, ns, projectID string, s
 		}
 		if app != nil {
 			if dig(app, "metadata", "deletionTimestamp") != nil {
-				pending++ // delete cascade in flight
+				pending++                 // delete cascade in flight
+				s.endSync(ctx, app, dbID) // or held by a sync that DeleteDatabase did not see or could not end
 			}
 			continue // database alive (or deleting) — its marker is in use
 		}
@@ -746,10 +802,10 @@ func (s *Service) SetParameters(ctx context.Context, dbID, engine string, params
 }
 
 // SetBackup changes the schedule and retention without unwiring the store.
-// Platform-managed changes edit an existing PostgreSQL policy, or turn backups
-// on for a PostgreSQL database made before its location had the platform store
-// (spec.Enabled). They never re-apply credentials of a wired database and
-// never migrate one from another store.
+// Platform-managed changes edit an existing policy, or turn backups on for a
+// database made before its location had the platform store (spec.Enabled).
+// They never re-apply credentials of a wired database and never migrate one
+// from another store.
 func (s *Service) SetBackup(ctx context.Context, projectID, dbID string, spec BackupSpec) error {
 	if err := spec.Validate(); err != nil {
 		return err
@@ -836,7 +892,8 @@ func (s *Service) TriggerBackup(ctx context.Context, dbID, stamp string) error {
 //
 // Ownership is the NAMESPACE plus the `<dbID>-` name prefix, which is the real test either way:
 // the namespace is per project, ids are proxcloud-generated, and nothing outside proxcloud and the
-// operators can write there.
+// operators can write there. Percona names its scheduled runs `cron-<cluster>-…`, so a mysql backup
+// is recognised by the cluster it names (spec.clusterName) as well.
 func (s *Service) ListBackups(ctx context.Context, projectID, dbID, engine string) ([]map[string]any, error) {
 	plural, group, version := BackupCRFor(engine)
 	if plural == "" {
@@ -851,7 +908,7 @@ func (s *Service) ListBackups(ctx context.Context, projectID, dbID, engine strin
 		// One namespace holds every database in the project, so a backup belonging to a sibling
 		// must never appear here.
 		name := digStr(it, "metadata", "name")
-		if !strings.HasPrefix(name, dbID+"-") {
+		if !strings.HasPrefix(name, dbID+"-") && digStr(it, "spec", "clusterName") != dbID {
 			continue
 		}
 		out = append(out, map[string]any{
@@ -860,9 +917,15 @@ func (s *Service) ListBackups(ctx context.Context, projectID, dbID, engine strin
 			"createdAt":  digStr(it, "metadata", "creationTimestamp"),
 			"startedAt":  digStr(it, "status", "startedAt"),
 			"finishedAt": digStr(it, "status", "stoppedAt"),
-			"error":      digStr(it, "status", "error"),
+			// Percona says why in stateDescription, CloudNativePG in error.
+			"error": cmp.Or(digStr(it, "status", "error"), digStr(it, "status", "stateDescription")),
 		})
 	}
+	// The API server lists by name, and the console shows only the first few. Its timestamps are
+	// all UTC in whole seconds, so they order as text.
+	slices.SortFunc(out, func(a, b map[string]any) int {
+		return cmp.Or(strings.Compare(b["createdAt"].(string), a["createdAt"].(string)), strings.Compare(a["name"].(string), b["name"].(string)))
+	})
 	return out, nil
 }
 
@@ -962,6 +1025,11 @@ func (s *Service) lbHost(ctx context.Context, ns, svcName string) (string, error
 // field manager, so a partial apply is an ownership retraction — every owned field absent from
 // the patch is REMOVED and the api server rejects the result with 422 (or silently drops the
 // resources-finalizer). Hence the full metadata + spec re-apply.
+//
+// A sync that still runs is ended when the spec changed: the chart puts backups in a later sync wave than the database,
+// and while a sync waits for the database to be healthy ArgoCD does not read a newer spec. A size that fits would never
+// reach a database that is down because its size does not. Not for an unchanged spec: ArgoCD does not repeat an ended
+// sync of the same spec.
 func (s *Service) PatchDatabaseApp(ctx context.Context, dbID string, mutate func(app map[string]any) error) error {
 	app, err := s.api.GetApplication(ctx, s.cfg.ArgoNamespace, dbID)
 	if err != nil {
@@ -993,7 +1061,15 @@ func (s *Service) PatchDatabaseApp(ctx context.Context, dbID string, mutate func
 		}
 		meta["uid"], meta["resourceVersion"] = uid, rv
 	}
+	before, err := json.Marshal(app["spec"])
+	if err != nil {
+		return err
+	}
 	if err := mutate(app); err != nil {
+		return err
+	}
+	after, err := json.Marshal(app["spec"])
+	if err != nil {
 		return err
 	}
 	for _, k := range []string{"labels", "annotations", "finalizers"} {
@@ -1012,7 +1088,13 @@ func (s *Service) PatchDatabaseApp(ctx context.Context, dbID string, mutate func
 	if s.cfg.Backup.PlatformManaged && errors.As(err, &apiErr) && apiErr.Status == 409 {
 		return ErrBackupConflict
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(before, after) {
+		s.endSync(ctx, app, dbID)
+	}
+	return nil
 }
 
 // PatchDatabaseValues mutates the Application's helm values in place (RESIZE, SCALE_REPLICAS…):
@@ -1038,6 +1120,9 @@ func (s *Service) SetChartVersion(ctx context.Context, dbID, version string) err
 		if src == nil {
 			return fmt.Errorf("dbaas: database %s: application carries no source", dbID)
 		}
+		if postgresOSBase(app) != "" && !chartReadsOSBase(version) {
+			return errChartWithoutOSBase
+		}
 		src["targetRevision"] = version
 		return nil
 	})
@@ -1050,6 +1135,8 @@ type DatabasePin struct {
 	ProjectID    string `json:"projectId"`
 	Engine       string `json:"engine"`
 	ChartVersion string `json:"chartVersion"`
+	// Notice says why a PostgreSQL database gets no more fixes where it is (postgresNotice).
+	Notice string `json:"notice,omitempty"`
 }
 
 // ListDatabasePins lists every proxcloud-managed database on this provider with its chart pin
@@ -1074,6 +1161,7 @@ func (s *Service) ListDatabasePins(ctx context.Context) ([]DatabasePin, error) {
 			ProjectID:    digStr(app, "metadata", "labels", LabelProject),
 			Engine:       digStr(app, "spec", "source", "helm", "valuesObject", "engine"),
 			ChartVersion: digStr(app, "spec", "source", "targetRevision"),
+			Notice:       postgresNotice(app, s.cfg.ChartVersion),
 		})
 	}
 	return out, nil

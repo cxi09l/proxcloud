@@ -21,7 +21,7 @@ branch](#the-release-procedure-on-a-release-branch).
 | `test.yml` | PRs targeting `main` (only the jobs the changed files can affect: [What runs when](#what-runs-when)); the merge queue (`merge_group`); pushes to `main`; nightly schedule, or the same nightly run started by hand (`workflow_dispatch`) | Hosted Go unit/integration tests, both SPA build/smoke tests, installer syntax/tests, credential-free Packer validation and offline image-pipeline tests, naming gates; required check `test-gate`. The nightly run loops every real-guest test 20 times ([The nightly run](#the-nightly-run)). Not triggered by release tags. |
 | `security-scan.yml` | PRs targeting `main` (only the scans the changed files can affect: [What runs when](#what-runs-when)); the merge queue (the same, for the group's changes); pushes to `main`; daily schedule, which then starts a manual run on the newest release branch; manual dispatch | Exact-head Trivy 0.76.2 scans of lockfiles, six local product images, eleven non-GPU template outputs, thirteen raw upstream bases (report-only) and a nondefault controlled-base prototype; required `security-gate` job and a PR summary comment. Nothing is pushed. Not triggered by release tags. |
 | `docker.yml` | PRs to `main`, the merge queue, `main` pushes, `v*` tags, manual dispatch | Job `bom-verify` runs first; on a tag it is the [platform BOM release gate](#platform-bom-verification-and-release-gate) and [the nightly gate](#the-nightly-run), and the builds wait for it. Required check `docker-gate`; a merge queue run builds like a PR and pushes nothing. PRs build, without pushing, those of the five images whose sources they change ([What runs when](#what-runs-when)). Image-relevant `main` pushes publish `dev-<7-char-sha>`; docs/chart-only changes can skip. Tags publish exact image tags, and after the Release the job `release-issues` comments on the issues it fixes ([What a release does to issues](#what-a-release-does-to-issues)); manual dispatch pushes `dev-<sha>` or `dev-<suffix>`. Every image is scanned with the gate of `security-scan.yml` before it is pushed ([the build cache](#the-build-cache-of-the-product-images)). Hosted runner. |
-| `helm.yml` | Chart-path PRs to `main`; app or managed-chart tags | PR lint/render only. App `v*` publishes `proxcloud`; `database-cluster-v*`, `proxmox-kamaji-cluster-v*`, `proxcloud-platform-v*`, `proxcloud-sandbox-v*` and `proxcloud-services-gateway-v*` publish their independent charts. A chart version already published is skipped when its content is the same and fails the job when it differs. Hosted runner; no publication on ordinary merge. |
+| `helm.yml` | PRs that change a chart or the platform BOM; app or managed-chart tags | PR lint/render, and the services gateway on its pinned HAProxy image in front of the BOM's RustFS image (`test_runtime.py`, about 80 s); no publication. App `v*` publishes `proxcloud`; `database-cluster-v*`, `proxmox-kamaji-cluster-v*`, `proxcloud-platform-v*`, `proxcloud-sandbox-v*` and `proxcloud-services-gateway-v*` publish their independent charts. A chart version already published is skipped when its content is the same and fails the job when it differs. Hosted runner; no publication on ordinary merge. |
 | `charts-mirror.yml` | PRs to `main` that touch the mirror manifest, the BOM, the script or its tests; `charts-mirror-v*` tags | PR runs the script's tests and a dry run with a read-only token: every third-party chart of the BOM is fetched, verified against its pin and packaged, nothing is pushed. A tag on a commit of `main` pushes each chart version that [the chart mirror](#chart-mirror) definitely does not serve yet to `ghcr.io/mutex-solutions/charts-mirror`, does not push over a served version, and records the digests. That is a rule of the script, not of the registry; see [limits of the gate](#limits-of-the-gate). Hosted runner. |
 | `bom-verify.yml` | PRs to `main` that touch `deploy/platform/**` or the script; weekly schedule; manual dispatch | Compares every pin of the platform BOM, and of each [previous BOM](#previous-boms), with its registry by anonymous pull; on a release PR (the BOM's `release` is not `-dev`) with `--release`, the tag's gate before the tag. Never a required check (it has a `paths` filter). Read-only token, no secret, nothing is pushed. Hosted runner. |
 | `release-base.yml` | PRs targeting a release branch (`release/**`) only: opened, a new head, reopened, and `edited` (a change of the base, of the title or of the body) | Check `release-base-check`: `release_policy.py base`, with the full history, fails when the head holds commits of `main` that the release branch lacks. It is the check of job `base-check` of `test.yml`, under a name of its own and started by a change of the base too ([The base of a pull request into a release branch](#the-base-of-a-pull-request-into-a-release-branch)). Read-only token, no secret, nothing is pushed. Hosted runner. |
@@ -29,7 +29,10 @@ branch](#the-release-procedure-on-a-release-branch).
 | `sandbox-templates.yml` | Selected source pushes/PRs, schedule, manual dispatch | PR read-only build; trusted runs push built-in images, then `main` opens a digest-pin PR. Not cluster deployment. Hosted runner. |
 | `vm-export-tools.yml` | Tool-image recipe pushes/PRs, manual dispatch on `main` | PR builds, smokes and scans the VM export tool image with a read-only token. `main` then pushes it to GHCR under one tag it never replaces and records the digest; `capsule.py` pins one reviewed digest and the export job pulls it. Hosted runner. |
 | `clusterctl.yml` | Image-recipe PRs to `main`; `proxcloud-clusterctl-v*` tags | PR builds and scans `proxcloud-clusterctl` (clusterctl and kubectl built from the upstream source of their release tags with patched `golang.org/x/net` and `golang.org/x/text`, baked provider manifests, the proxmox provider's rewritten to the image of `images.capmox`). A tag is refused while the Dockerfile's `CAPMOX_IMAGE` is `pending` with a read-only token. A tag that equals the image's version label and points at a commit of `main` pushes it once to GHCR under that version, refusing an existing tag, and records the digest. Hosted runner. |
-| `capmox.yml` | Image-recipe PRs to `main` and `release/**`; `proxcloud-capmox-v*` tags | PR builds and scans `proxcloud-capmox` (`deploy/capmox`: cluster-api-provider-proxmox v0.9.2 built from the upstream source of its release tag with go-proxmox v0.12.0, the two commits of upstream pull request 978 as a sha256-pinned patch, and the `golang.org/x/net` and `golang.org/x/text` versions of the clusterctl image; the upstream unit tests of the patched packages run in the build) with a read-only token. A tag `proxcloud-capmox-v<version>-pc.<n>` that equals the image's version label and points at a commit of `main` pushes it once to GHCR under that version, refusing an existing tag, records the digest and attests its build provenance (verified in the same run). A reviewed change then pins the digest as `images.capmox` in the BOM, as `capmox_image` in the installer's `versions.yml` and as `CAPMOX_IMAGE` in `deploy/clusterctl/Dockerfile`; until then the three hold `pending`. Hosted runner. |
+| `capmox.yml` | Image-recipe PRs to `main` and `release/**`; `proxcloud-capmox-v*` tags | PR builds and scans `proxcloud-capmox` (`deploy/capmox`: cluster-api-provider-proxmox v0.9.2 built from the upstream source of its release tag with go-proxmox v0.12.0, the two commits of upstream pull request 978 as a sha256-pinned patch, from `-pc.2` a patch that compares the VM's identity before a delete, and the `golang.org/x/net` and `golang.org/x/text` versions of the clusterctl image; the upstream unit tests of the patched packages run in the build) with a read-only token. A tag `proxcloud-capmox-v<version>-pc.<n>` that equals the image's version label and points at a commit of `main` pushes it once to GHCR under that version, refusing an existing tag, records the digest and attests its build provenance (verified in the same run). A reviewed change then pins the digest as `images.capmox` in the BOM, as `capmox_image` in the installer's `versions.yml` and as `CAPMOX_IMAGE` in `deploy/clusterctl/Dockerfile`; until then the three hold `pending`. Hosted runner. |
+| `app-updates.yml` | PRs to `main` and `release/**` that touch `update-receiver/**`; `app-updates-v*` tags | PR builds the [update service](../update-receiver/README.md) (its tests run in the build) and scans the image with a read-only token. A tag `app-updates-v<x.y.z>` that equals the image's version label and points at a commit of `main` pushes it once to `ghcr.io/mutex-solutions/app-updates`, refusing an existing tag, records the digest and attests its build provenance. The infrastructure repository pins the digest. Hosted runner. |
+| `publish-update.yml` | Manual dispatch; the job `publish-update` of `docker.yml` starts it after the Release of a stable tag | Tells the update service the newest version, with GitHub's identity token (`id-token: write` and nothing else). A lower version than the published one changes nothing and stays green; the input `rollback` allows it. Hosted runner. |
+| `autoscaler.yml` | Nightly schedule, manual dispatch, PRs that touch the cluster chart, `test/autoscaler` or the provider pins of `deploy/clusterctl/Dockerfile` | `test/autoscaler`: the cluster autoscaler as the chart renders it, with the real Cluster API core and no Proxmox, in one kind cluster per Kubernetes minor of the chart's image map. Never a required check (it has a `paths` filter). Read-only token, no secret, nothing is pushed. Hosted runner. |
 | `vm-artifact-export.yml` | Manual dispatch on `main` only: `variant`, `os`, `kubernetes_version`, `template_vmid`, optional build target `environment` | One run from a lab template to a published image. `export` (self-hosted, label `proxcloud-vm-artifact-export`, no registry credential): template guard, read-only copy, inventory, review, sanitize, postscan, cold boot, bundle, public evidence. Then hosted: `publish` (calls `vm-artifacts.yml`), `attest` (build provenance for the pushed digest, verified in the job, and for the evidence record's sha256) and `verify` (anonymous pull, no credential). No PR/fork trigger; the export job uses the environment `vm-artifact-export` (a named build target: that environment instead), and its runner must be restricted to this workflow on `main` (owner settings, not expressible here). See [VM artifact export and publishing](vm-artifact-publishing.md). |
 | `vm-artifacts.yml` | Called by `vm-artifact-export.yml` only (`workflow_call`); no manual or event trigger | The reusable publisher: accepts only the successful `export` job of the calling run and only for what was dispatched, re-verifies the three files, refuses an existing tag, pushes with ORAS and records the digest of that push. Hosted runner. |
 | `vm-templates.yml` | Selected image-source pushes to `main`, weekly schedule, manual dispatch | Builds Debian/Ubuntu templates directly in PVE and publishes by pool/tags. Privileged self-hosted runner; no PR/fork trigger. |
@@ -59,7 +62,7 @@ counts under both names and a deleted file under its own) and matches them again
 | Brand images: `docs/assets/brand/*.svg`, `docs/assets/brand/*.png` | `rebrand-gate` | none | none |
 | Documentation a test reads: `CHANGELOG.md` | `installer`, `rebrand-gate` | none | none |
 | `docs/releases/**` (a release pull request) | `installer`, `go-guest`, `rebrand-gate` | none | none |
-| `docs/proxmox-permissions.md`, `docs/vm-artifact-publishing.md`, `docs/billing.md` | `go-test`, `rebrand-gate` | none | none |
+| `docs/managed-services.md`, `docs/proxmox-permissions.md`, `docs/vm-artifact-publishing.md`, `docs/billing.md` | `go-test`, `rebrand-gate` | none | none |
 | Go: `cmd/**`, `internal/**`, `pkg/**` | `go-test`, `installer` | api, sandbox-proxy, sandbox-runtime | filesystem, api, sandbox-proxy, sandbox-runtime (and sandbox-import for `cmd/sandbox-import/**`, `internal/sandboximport/**`; `template-images` for `cmd/mcp-gateway/**`) |
 | `go.mod`, `go.sum` | `go-test`, `installer` | api, sandbox-proxy, sandbox-runtime | filesystem, the four Go images, `template-images` |
 | `test/**` | `go-test`, `installer` | none | filesystem |
@@ -71,6 +74,7 @@ counts under both names and a deleted file under its own) and matches them again
 | Sign-in: `internal/platform/{sso,user,org,projectinvite,account}/**`, `pkg/auth/**`, the Keycloak and realm job pins (`deploy/compose/compose.yaml`, the chart's `Chart.yaml`, `Chart.lock` and `values*.yaml`, `installer/playbooks/group_vars/all/versions.yml`, `web/client/e2e-keycloak/compose.yaml`), the realm files and seed of the Compose install, `deploy/charts/proxcloud/files/keycloak-sso.json`, `test/sso-drill/**` | also `sso-drill` | as their other rows | as their other rows |
 | `installer/**` | `go-test`, `installer` | none | filesystem |
 | `images/**` | `installer` | none | filesystem |
+| `update-receiver/**` (the receiver of the [update check](update-check.md), a Go module of its own) | `update-receiver` | none (`app-updates.yml` builds its image) | filesystem (`app-updates.yml` scans its image) |
 | `web/client/**` (its bundled Markdown under `src/docs/content` included) | `spa-smoke (client)` | web | filesystem, web-client |
 | of which `web/client/src/lib/menu-url-placeholders.json` (a Go test reads it) | also `go-test` | as above | as above |
 | `web/admin/**` (the same) | `spa-smoke (admin)` | admin | filesystem, web-admin |
@@ -133,7 +137,7 @@ requires `security-gate` alone. Each gate job runs on every pull request and mer
 (`if: always()`), so its check is never left waiting, and `needs` every other job of its workflow
 except the ones that come after it and judge nothing of a change (`nightly-issue` and
 `forward-notice` of `test.yml`; `full-scan-issue`, `scan-release-line` and the two comment jobs
-of `security-scan.yml`; `release-issues` of `docker.yml`). `.github/scripts/tests/test_ci_gates.py` (job `installer`) fails
+of `security-scan.yml`; `release-issues` and `publish-update` of `docker.yml`). `.github/scripts/tests/test_ci_gates.py` (job `installer`) fails
 when a job is missing from its gate's `needs`, and when `changes` has no output under a needed
 job's name (`-` as `_`) that the job's `if` reads, or the literal `'true'` for a job that always
 runs (`rebrand-gate`, `bom-verify`). A shard of a matrix is never a required check: the gate
@@ -317,9 +321,9 @@ about 41 minutes, 30 of them the nine real-guest load balancer tests):
 
 | Job | What it runs |
 |---|---|
-| `go-test` | `gofmt`, `govulncheck` (with the release toolchain), the unit tests (`go test ./...`), the Compose install test, the prepull policy module, and the integration tests of `test/integration` that start no guest, with `cmd/api` |
+| `go-test` | `gofmt`, `govulncheck` (with the release toolchain), the unit tests (`go test ./...`), the Compose install test, the prepull policy module, and the integration tests of `test/integration` that start no load balancer guest, with `cmd/api`. One of them, `TestNodeLeg` (`node_leg_test.go`), runs the node leg command in a privileged container and builds its image, `test/integration/images/node-leg.Dockerfile`, in every run: it needs the Debian mirror and `download.proxmox.com`. When one of them does not answer in three tries the job is red and the build says `mirror:`. The test takes about 1 to 2 minutes |
 | `go-guest (udp-stop-start)`, `go-guest (udp-a)`, `go-guest (udp-b)`, `go-guest (other-a)`, `go-guest (other-b)` | the nine real-guest load balancer tests (build tags `integration && guest`), each shard on its own runner, with the four guest images (below) |
-| `go-platform` | the integration tests of `internal/platform/project` (one PostgreSQL per test, the function tests under `-race`) and the one of `internal/platform/admin` |
+| `go-platform` | integration tests of `internal/platform/project` (function tests under `-race`), `internal/platform/admin`, `internal/cloud/syncjob` and `internal/cloud/dbaascred` (including backup credential repair and concurrent creation); one PostgreSQL per test |
 
 - **Every guest test runs in exactly one shard, by construction.** The shards are `-run` / `-skip`
   pairs over the names that start with `TestLB`:
@@ -674,6 +678,16 @@ Do not assume `latest` or the Compose-only `dev` tag is a CI output. Pin an
 actually published version/digest; source `main` image tags use `dev-<short-sha>`.
 No image is produced for some documentation/chart-only commits.
 
+The API image knows its version: `docker.yml` passes the build argument `REVISION` (the tag on a tag, else the
+commit), the Go build stamps it into `internal/version`, and `proxcloud-api version` prints `0.17.0`, `0.17.0-rc.1`
+or `0.17.0-dev+<7-char-sha>`. Before the scan and the push, the build runs that command and fails when the answer is
+not the version it builds (the linker ignores a stamp whose variable was renamed). The images of a tag are built at
+the tag, so a release never carries the stamp of the `dev-<short-sha>` image of its commit. Stage 35 of the
+installer (`images.build`, the default) passes the same argument: the `vX.Y.Z` or `vX.Y.Z-rc.N` tag of its checkout
+when no image source is modified, else the commit. A build without the argument, or from a source archive without
+git, says `X.Y.Z-dev`: the base is `PortalVersion`, whose meaning does not change. The consoles read the version from
+the API after the sign-in; it is not stamped into their images, whose files anybody can fetch.
+
 The configured destination for app Helm publication is
 `oci://ghcr.io/mutex-solutions/charts` (it holds the `0.4.0-rc.1` prerelease and
 `0.4.0` stable charts).
@@ -693,7 +707,8 @@ Managed charts use their own metadata versions and reject a mismatching tag.
 `proxmox-kamaji-cluster` `0.1.21` for new tenant clusters and the sandbox cluster (the Gateway API schema carriers
 synced with server-side apply, #824, on top of where Cilium's operator and MetalLB's controller may run) and `0.1.19`
 for the platform cluster (the load balancer controller's watch),
-`proxcloud-platform` `0.1.4` (deleting the MachineDeployment of a removed node group) and `proxcloud-sandbox` `0.2.6`
+`proxcloud-platform` `0.1.4` (deleting the MachineDeployment of a removed node group; the BOM of `main` names `0.1.5`, the
+machines that answer for the load balancer addresses, `pending` until its tag publishes it) and `proxcloud-sandbox` `0.2.6`
 (the warming deny-all policy Cilium accepts, #857, on top of 0.2.5's proxy and runtime built with Go 1.27.5 and the
 runtime of `0.2.4` whose `sandbox-init` kills a command at its exec timeout),
 all published from their own tags and pinned by digest in the platform BOM, need separate
@@ -704,7 +719,9 @@ published chart with the one it packaged, file by file; the same content is skip
 job run again), other content fails the job. A read of the registry that does not say
 "not found" (or GHCR's "denied" for a chart that has no package yet) fails the job too and
 pushes nothing: GHCR moves a tag on push, so a push after a misread would replace the
-version. See the
+version. A push that GHCR takes but cannot tag yet (`failed to perform "Tag" on destination
+… not found`, seen on `v0.15.3` and `v0.16.0`) is tried again up to four times, here and in the
+chart mirror's script. See the
 [chart overview](../deploy/charts/README.md).
 
 Two chart versions were published on 2026-12-10 and are pinned by the platform BOM of `v0.15.0-rc.1`:
@@ -734,9 +751,11 @@ credential or kubeconfig. GitHub supplies `GITHUB_TOKEN`; publish jobs request
 `packages: write`, and release creation requests `contents: write`. Three jobs request
 `issues: write` and nothing else to write: `nightly-issue` of `test.yml`, `full-scan-issue`
 of `security-scan.yml`, and `release-issues` of `docker.yml`, which runs after the Release
-of a tag ([What a release does to issues](#what-a-release-does-to-issues)). One job requests
+of a tag ([What a release does to issues](#what-a-release-does-to-issues)). Three jobs request
 `actions: write` and nothing else to write: `scan-release-line` of `security-scan.yml`, which
-starts the daily scan of the newest release branch. Keep the
+starts the daily scan of the newest release branch, `publish-update` of `docker.yml`, which
+starts `publish-update.yml` after the Release of a stable tag, and the job of
+`vm-artifact-export.yml` that starts `vm-catalog.yml`. Keep the
 repository token default read-only and grant only necessary job permissions.
 Existing packages must grant the workflow repository access. A public repository
 does not automatically make every newly created GHCR package public: verify each
@@ -755,6 +774,29 @@ explains exact keys. No GitHub Environment is wired into these jobs; environment
 secrets alone will not be consumed without a workflow change. Secrets masking is
 best-effort and does not sanitize artifacts, substrings or transformed values.
 The OS manifest intentionally exports only `os`, `built`, `version`.
+
+`docker.yml` reads one repository secret, `UPDATE_CHECK_MASTER`: the master key of the daily
+[update check](update-check.md), which only this workflow and the receiver hold. On a `v*` tag
+`.github/scripts/update_check_key.py` derives the key of that one release, HMAC-SHA256(master key,
+version without the `v`), and only that key goes into the API's build, as a build secret:
+
+- `internal/updatecheck/maskkey` writes it into the source under random bytes that are new in every
+  build, so it is in no build log, no layer, label, environment or history, and not readable in the
+  binary. Whoever takes the program apart can still get it; it is worth that one version.
+- Before the push, a step asks the built image to sign and checks the version and the signature. It
+  then searches every layer and the image's configuration for the key and the master key, as bytes,
+  hexadecimal and base64. A build that is no release must have no key.
+- Without the secret a release builds with a warning and never sends the request.
+
+To set it:
+
+- `openssl rand -hex 32` makes the master key. The receiver ([its guide](../update-receiver/README.md))
+  holds the same value.
+- Add the secret last, when the receiver answers under its host: a release has the host and its key
+  compiled in.
+- A key taken out of one release needs no new master key: the receiver switches that version off.
+  Change the master key only when it leaked itself. Every older release then stops being counted and
+  no longer hears of a newer version.
 
 ## Hosted versus privileged self-hosted runners
 
@@ -884,7 +926,8 @@ A pull request that aims at the self-hosted runners on purpose is closed, and th
 `.github/scripts/tests/test_ci_outside.py` (job `installer`) reads every workflow file and fails when a
 workflow gets a trigger that runs with our rights on outside input (`pull_request_target`,
 `workflow_run`, `issue_comment` and the like), when a workflow that runs for a pull request names a
-runner that is not hosted, declares an environment, reads a secret other than `GITHUB_TOKEN` or has a
+runner that is not hosted, declares an environment, reads a secret other than `GITHUB_TOKEN` (one exact
+exception: `UPDATE_CHECK_MASTER` in `docker.yml`, only in the expression that asks for a tag first) or has a
 job with a write token that no condition keeps away from a pull request (and from the merge queue, where
 the workflow runs there), and when one of the three image build workflows gets a trigger other than a
 dispatch, the schedule and its one push filter. In every workflow, a job whose token may write (a `write`
@@ -910,7 +953,7 @@ no credentials) prints one line per pin and exits 1 on any failure:
 
 | Pin | What is compared |
 |---|---|
-| OCI chart, container image, VM image | Anonymous pull token, then `HEAD` of the tag's manifest: its `Docker-Content-Digest` header must equal the pin. |
+| OCI chart, container image, VM image | Anonymous pull token, then `HEAD` of the tag's manifest: its `Docker-Content-Digest` header must equal the pin. An image in a component's Helm values counts too, as `<repository>:<tag>@<digest>` or as `{repository: …, tag: "<tag>@<digest>"}` for a chart without a digest field (`kamaji-etcd`). |
 | Chart in an `https://` repository | The repository's `index.yaml` is fetched; the `digest` of the entry with that exact name and version must equal the pin. |
 | k3s binary and install script (`url` + `sha256`) | The file is downloaded (at most `--max-download-mb`, default 256) and hashed. |
 
@@ -1081,8 +1124,9 @@ so `main` could not be tagged until the next release commit dropped `-dev`: the 
 `all pins match`, on the BOM and on the thirty-one previous BOMs). The pull request after that tag
 set the BOM on `main` to `0.15.0-dev` and added `deploy/platform/previous/0.14.0.yaml`, so `main`
 could not be tagged until the next release commit dropped `-dev`. `release/v0.15` was cut from `main` at `7fe8bebd`
-with that BOM, and the pull request after the cut set the BOM on `main` to `0.16.0-dev`, so `main` cannot be tagged
-until the next release commit drops `-dev`. The release branch `release/v0.14`, cut at
+with that BOM, and the pull request after the cut set the BOM on `main` to `0.16.0-dev`. `release/v0.16` was cut
+from `main` at `37d2f5ec` with that BOM, and `main` moved to `0.17.0-dev` after the release `v0.16.1`, so it cannot be
+tagged until the next release commit drops `-dev`. The release branch `release/v0.14`, cut at
 the tag `v0.14.0`, was set to `0.14.1-dev` with the same kept BOM (#702), so it could not be tagged
 either: the commit of the candidate `v0.14.1-rc.1` sets its release to `0.14.1-rc.1` (checked on
 2026-12-05 on that commit: `--release` prints `all pins match`, on the BOM and on the thirty-two
@@ -1225,7 +1269,8 @@ is cut. A patch without a candidate goes straight to its release pull request.
 
 7. **The tag**: `git tag vX.Y.Z C && git push origin vX.Y.Z`. The tag's runs gate again, then publish
    the five images, the app chart and the GitHub Release; read the `docker` and `helm` runs and the
-   Release before telling anyone to install. A tag is never moved or deleted.
+   Release before telling anyone to install. After a stable tag read the `publish-update` run too, and
+   start it again if it is red: `docker` stays green without it. A tag is never moved or deleted.
 8. **After the tag**, one pull request into the branch keeps the tag's BOM under `previous/` and sets
    the next `-dev` ([Previous BOMs](#previous-boms)), in the BOM and in `PortalVersion`
    (`X.Y.(Z+1)-dev`; after a candidate `vX.Y.Z-rc.N` it stays `X.Y.Z-dev`); then a forward merge brings
@@ -2905,8 +2950,11 @@ pair is a previous BOM under `deploy/platform/previous/` and the BOM of the
 commit. `platformlife.Classify` decides per pair whether the move is allowed:
 the release line, the tenant charts and the versions of the product's own
 charts may differ, and so may the seed's k3s and the Kubernetes version with
-its node image, each by a patch or by one minor up; and cert-manager's version,
-in a pair that changes no k3s, Kubernetes version or node image. `go test
+its node image, each by a patch or by one minor up; and the versions of the
+allow-listed third-party charts (`thirdPartyMoves` in `plan.go`: cert-manager on
+both clusters; `cilium`, `cnpg`, `barman-cloud`, `kamaji-crds`, `kamaji`,
+`kamaji-etcd`, `proxmox-csi` and `mariadb-operator` on the platform cluster), in a pair that changes no k3s, Kubernetes version or node
+image. `go test
 ./internal/platformlife` holds the rest:
 
 - **`upgradeFrom` is a statement the release makes.** A component of the
@@ -2963,18 +3011,31 @@ in a pair that changes no k3s, Kubernetes version or node image. `go test
   cluster chart then only in the add-on's HelmChartProxy. List a version in
   `upgradeFrom` of `sandbox` only for a pair this test compared: a new sandbox
   chart version needs the comparison from every version it lists.
-- **A cert-manager move was read (`TestCertManagerMoveRenders`).** Every
-  cert-manager row a pair allows must be a move listed in `certManagerReads`
+- **A services gateway move changes the config alone
+  (`TestServicesGatewayMoveChangesOnlyTheConfig`, `services_gateway_test.go`).** The test renders the gateway chart of
+  every previous BOM, as published, and the chart in the tree with the values a run writes. Only the ConfigMap and the
+  pods' `checksum/config` annotation may differ: the Services with the site's address, the certificates and the issuers
+  stay. List a version in `upgradeFrom` of `services-gateway` only while this holds for it. Without the entry every
+  platform of a release with that version is refused the move, also one without object storage.
+- **A third-party chart move was read (`TestThirdPartyMoveRenders`).** Every
+  row a pair allows for a third-party chart on the move allow-list
+  (`thirdPartyMoves` in `plan.go`) must be a move listed in `thirdPartyReads`
   (`upgrade_chart_test.go`), where the release records what it read in
-  upstream's upgrade notes for that pair. The test takes both chart versions
+  upstream's upgrade notes for that pair and what the new chart stops and
+  starts rendering. The test takes both chart versions
   (from the chart mirror by the BOM's digest; a version no BOM pins yet from
   upstream by its index digest; each once, the test chart cache, below),
-  renders each with the values a run gives the
-  seed's and the platform cluster's Application at the BOM's Kubernetes
-  version, requires every CRD at the one version `v1`, served and stored, and
+  renders each with the values a run gives the component's Application at the
+  BOM's Kubernetes version, requires every CRD that the chart renders at the
+  one version `v1`, served and stored (cert-manager), no immutable field of an
+  object to differ (a selector, a `roleRef`, a StorageClass), and
   the objects the new chart stops and starts rendering to be exactly the ones
-  listed. List the old version in cert-manager's `upgradeFrom` only with such
-  an entry.
+  listed. A chart that stops rendering a CRD fails, listed or not: ArgoCD would
+  prune the CRD and with it every object of its kind (it reads
+  `helm.sh/resource-policy: keep` as "do not delete with the Application" only).
+  List the old version in the chart's `upgradeFrom` only with such
+  an entry, and add a sanctioned values delta to `thirdPartyDeltas` in the
+  same pull request when the move changes a value.
 - **The test chart cache (`chartcache_test.go`).** The three tests above read a
   published chart from the registry once per digest per machine, not once per
   call. The cache is `proxcloud-test-charts` under the user's cache directory
@@ -2992,11 +3053,16 @@ in a pair that changes no k3s, Kubernetes version or node image. `go test
   directory is safe: the next run pulls again.
 - **The plan as the operator reads it (`TestUpgradePlanGolden`).** Goldens under
   `testdata/upgrade/0.8.1-to-<case>/plan.golden.json`: 0.8.1 to a next release
-  with the own charts bumped (allowed), with a third-party chart or a node image
-  bumped next to them (refused), with cert-manager alone (allowed) and with
-  cert-manager next to a k3s or a node image move (refused). They are fixtures, built from the 0.8.1 BOM, and
+  with the own charts bumped (allowed), with an allow-listed third-party chart
+  (`cilium`; and every allow-listed one) bumped next to them (allowed), with a
+  third-party chart not on the allow-list (`metallb`) or a node image bumped
+  next to them (refused), with cert-manager alone (allowed), with an allow-listed
+  third-party chart next to a k3s move (refused) and with cert-manager next to a
+  k3s or a node image move (refused). They are fixtures, built from the 0.8.1 BOM, and
   do not move with the BOM on `main`. `TestClassifyRefuses` has one case per kind
-  of refused entry.
+  of refused entry; `TestThirdPartyMovesPlan`, `TestThirdPartyValuesDelta`,
+  `TestThirdPartyFeatureAddition` and `TestThirdPartyMoveAllowList` hold the
+  allow-list, the values delta and the feature-add path.
 - **A `-dev` BOM is never a target.** The BOM on `main` is refused as a target
   until the release commit drops `-dev`.
 
@@ -3017,12 +3083,17 @@ What a release must do when it changes a pin, before its tag:
    BOM and never ahead of it (the kubectl in the clusterctl image follows the
    second one and is supported one minor from the API server).
 3. cert-manager: read upstream's upgrade notes for the pair (one minor at a
-   time), add the move to `certManagerReads`, and list the old version in
+   time), add the move to `thirdPartyReads`, and list the old version in
    `upgradeFrom` of both entries. A release that also moves k3s, Kubernetes or
    the node image refuses it: move cert-manager in a release of its own.
-4. Any other pin (an image, a provider, another third-party chart): every platform of
-   an earlier release is refused the move. Say so in the release notes; the
-   platforms keep working on their BOM.
+4. Any other third-party chart: only one on the move allow-list (`thirdPartyMoves`: `cilium`, `cnpg`,
+   `barman-cloud`, `kamaji-crds`, `kamaji`, `kamaji-etcd`, `proxmox-csi`, `mariadb-operator` on the platform cluster) moves in an upgrade.
+   `kamaji` and `kamaji-crds` move together, at one version (`BOM.Validate`). Read upstream's upgrade notes
+   for the pair, add it to `thirdPartyReads` in `upgrade_chart_test.go`, list the old version in its `upgradeFrom`,
+   and add its sanctioned values delta to `thirdPartyDeltas` when the move changes a value; a release that also
+   moves k3s, Kubernetes or the node image refuses it like cert-manager. A third-party chart not on the allow-list,
+   and any other pin (an image, a provider): every platform of an earlier release is refused the move. Say so in
+   the release notes; the platforms keep working on their BOM.
 5. Read the plan the release gives a platform of each earlier release: on a
    build of the release commit, `GET …/plan` of such an installation, or
    `PlanFor` in a test.
@@ -3032,17 +3103,32 @@ only the release record changes. The other 38 plans are the ones below, with `0.
 `0.15.0-rc.2` to `0.15.0` on 2026-12-12 changed just that record, with sandboxes off. This was on CI's images of
 `a781b1f7`, not the published images.
 
-The pairs of the BOM of `main` (`0.16.0-dev`) after the Kubernetes bump (k3s `v1.36.8+k3s1`, Kubernetes 1.36.8 with
+The pairs of the BOM of `main` with cert-manager v1.21.4, `cilium` 1.19.12, `proxmox-csi` 0.5.17, `cnpg` 0.29.2,
+`barman-cloud` 0.9.0, `kamaji-crds` and `kamaji` 26.12.4-edge and `kamaji-etcd` 0.19.0 (the digests of
+`charts-mirror-v5`), each with the version of the 0.16.0 BOM in `upgradeFrom`. Its k3s, Kubernetes, node image and
+kube-vip are those of 0.16.0, so each pair from 0.16.0-rc.1, 0.16.0 and 0.16.1 has eleven
+changes: the release (record only), the nine chart rows and `workload/mariadb-operator` (added), no seed
+part and no machine replaced. Two of the rows change values, by their rows in `thirdPartyDeltas`: `kamaji` (resources and
+telemetry) and `kamaji-etcd` (the etcd image and the defragmentation). The other 44 kept BOMs have no `barman-cloud`, which
+is added, and are refused on exactly the other eight chart rows. The 32 that pin
+cert-manager v1.21.3 get the pair gate's sentence on all eight. The 12 that pin v1.20.2 get it on the six that are not
+cert-manager's, and "version v1.20.2 is not in upgradeFrom of v1.21.4" on the two cert-manager rows. All of them reach
+this BOM through 0.16.0 (`TestRefusedPreviousBOMsReachThisBOMThrough0160`), the 12 through 0.15.3 first.
+`TestUpgradeRollsNoMachine` therefore compares these three pairs; `TestThirdPartyMoveRenders` takes both versions of each chart
+from the mirror by digest and passes. No such move has run on a lab (2026-12-22).
+
+The pairs of the BOM of `main` (`0.17.0-dev`) after the Kubernetes bump and before those charts (k3s `v1.36.8+k3s1`, Kubernetes 1.36.8 with
 its node image, kube-vip v1.3.2; the release `v0.15.3` is the last on 1.36.6). Every kept BOM before 0.16.0-rc.1
-names 1.36.6 or 1.35.10, and 0.16.0-rc.1, 0.16.0 and 0.16.1 have this BOM's pins: from them the plan is the release
-line alone, record only, no machine replaced. The 32 kept BOMs that pin cert-manager v1.21.3 (0.10.2-rc.1 to 0.15.3) form allowed
+names 1.36.6 or 1.35.10, and 0.16.0-rc.1, 0.16.0 and 0.16.1 have this BOM's pins: from them the plan is the release line,
+record only, and the added `workload/mariadb-operator`, which a run renders only when `spec.databases.engines` asks for
+it; no machine is replaced. The 32 kept BOMs that pin cert-manager v1.21.3 (0.10.2-rc.1 to 0.15.3) form allowed
 pairs: each has the `machines` and `seed.k3s` rows, and cert-manager stays where it is because the pair gate lets no third-party
 chart move with a pair that replaces machines. The 12 kept BOMs that pin cert-manager v1.20.2 (0.8.0 to 0.10.1 and their
 candidates) are refused by the pair gate on both cert-manager rows (`seed/cert-manager` and `workload/cert-manager`):
 `PlanFor` gives `allowed` false and an apply answers `409 upgrade_refused`; they upgrade to a release that pins
 v1.21.3 first, then to this one ([managed-services.md](managed-services.md#upgrade-to-kubernetes-1368) gives the
 steps). `TestPreviousBOMsMoveWithTheKubernetesBump` (named `TestPreviousBOMsMoveCertManager` in the dated paragraphs
-below, that describe the pins of their own BOM) holds each pair's rows. A lab drill of 2026-12-18
+below, that describe the pins of their own BOM) held each pair's rows. A lab drill of 2026-12-18
 moved a platform from the 0.15.3-rc.1 BOM to it; its gaps are in
 [managed-services.md](managed-services.md#upgrade-to-kubernetes-1368).
 
@@ -3685,7 +3771,7 @@ The pairs of the BOM on `main` before the candidate (the eleven below and 0.10.1
 `tenantCharts.kubernetes` and `pc-platform` 0.1.15 to 0.1.16, five. The nine BOMs on Kubernetes 1.35.10 are refused:
 the pair moves k3s, Kubernetes and the node image too, and both cert-manager rows carry the pair gate's sentence.
 `TestPreviousBOMsMoveCertManager` states each answer by name; `TestUpgradeRollsNoMachine` compares the three allowed
-pairs and passes, `TestCertManagerMoveRenders` pulls both cert-manager versions from the mirror by digest and
+pairs and passes, `TestThirdPartyMoveRenders` pulls both cert-manager versions from the mirror by digest and
 passes, and `TestPreviousBOMsMoveAsTheirPinsDiffer` holds each allowed pair to its split (2026-11-21). A development BOM carries nothing:
 on a build of `main`, an installation that stands in the replacement of its machines toward 0.10.1-rc.1,
 0.10.1-rc.2 or 0.10.1 goes on to that target with a Retry, by the kept file, with nothing to confirm
@@ -3835,22 +3921,24 @@ compared with the mirror before the first push.
 
 Kamaji: upstream publishes its chart for edge releases only as the moving
 version `0.0.0+latest`. The mirror packages `charts/kamaji` and
-`charts/kamaji-crds` from the upstream tag `26.11.2-edge` (commit
-`31fed7a654b361ff8332a79184e6b0d2a05eb343`), the tag of the image the BOM pins,
-as chart version and `appVersion` `26.11.2-edge`. That is a valid SemVer
-version without `+`, equal to the upstream tag, and it makes the chart's
-default image the pinned one. The `kamaji` chart declares `kamaji-etcd` as a
-dependency and locks `0.15.0`; that archive is vendored by sha256, as upstream's
-own package does, although the platform installs `kamaji-etcd` 0.18.1
-separately and sets `kamaji-etcd.deploy: false`.
+`charts/kamaji-crds` from the upstream tag `26.12.4-edge` (commit
+`d0c56578b9d77f9dd3071a24f685d554dba5a6ba`), as chart version and `appVersion`
+`26.12.4-edge`. That is a valid SemVer version without `+`, equal to the
+upstream tag, which is also the image tag, so it makes the chart's default image
+the one of that tag. The `kamaji` chart declares `kamaji-etcd` as a dependency
+and locks `0.19.0`; that archive is vendored by sha256, as upstream's own
+package does, although the platform installs `kamaji-etcd` separately and sets
+`kamaji-etcd.deploy: false`. `charts-mirror-v5` published it, and the BOM pins it.
+The BOMs up to 0.16.0 pin `26.11.2-edge`, which `charts-mirror-v1` published from commit
+`31fed7a654b361ff8332a79184e6b0d2a05eb343` with `kamaji-etcd` 0.15.0 vendored.
 
 Difference between a mirrored Kamaji chart and `charts/<chart>` of the upstream
 commit, all of it:
 
-- `Chart.yaml`: `version` and `appVersion` are `26.11.2-edge` (upstream:
+- `Chart.yaml`: `version` and `appVersion` are `26.12.4-edge` (upstream:
   `0.0.0+latest` and `latest`); the annotation `charts-mirror/changes` is
   added (`Modified by oci://ghcr.io/mutex-solutions/charts-mirror: version set
-  to 26.11.2-edge and appVersion set to 26.11.2-edge; see NOTICE`); and
+  to 26.12.4-edge and appVersion set to 26.12.4-edge; see NOTICE`); and
   `helm package` rewrites the file (key order, no comments, long lines
   folded). Upstream's annotations are kept.
 - `LICENSE`: added, a byte-for-byte copy of the `LICENSE` at the root of the
@@ -3861,7 +3949,7 @@ commit, all of it:
   repository, tag, commit and directory and lists these changes. The paragraph
   has no date, so it does not change the `content` digest between runs.
 - `kamaji` only: `charts/kamaji-etcd/`, the dependency: the files of its
-  publisher's 0.15.0 archive, unpacked by `helm package`, unchanged.
+  publisher's 0.19.0 archive, unpacked by `helm package`, unchanged.
 - Not included: `.helmignore`, `Makefile` and `README.md.gotmpl`, which the
   chart's own `.helmignore` excludes from any package.
 
@@ -3875,7 +3963,11 @@ neither chart directory has one, and both packaged archives hold `LICENSE`
 byte-equal to upstream's and a `NOTICE` that starts with upstream's 913 bytes.
 `diff -r` of each upstream chart directory against the unpacked archive shows
 exactly the differences listed above, and `charts/kamaji-etcd/` equals the
-unpacked publisher archive (sha256 `b8e88d5f...f209`) file for file.
+unpacked publisher archive (sha256 `b8e88d5f...f209`) file for file. Checked
+again on 2026-12-22 against commit `d0c56578b9d7` with Helm 3.21.4, with the
+same result: `LICENSE` and `NOTICE` of the root have the same sizes, and
+`charts/kamaji-etcd/` equals the publisher's 0.19.0 archive (sha256
+`dc0f2aa8...7da6`).
 
 `helm package` is not byte-reproducible: it stamps the current time on every
 file, so two runs give archives with different sha256 (measured with Helm
@@ -3883,11 +3975,11 @@ file, so two runs give archives with different sha256 (measured with Helm
 "the one archive CI pushed", not "what anyone can rebuild bit for bit". The
 script prints a second digest, `content`, over the path and sha256 of every file
 in the archive; that one is equal across runs and is what decides "same
-content" below. For the seven unchanged charts the published archive has the
+content" below. For the charts that are not repackaged the published archive has the
 sha256 of the upstream one.
 
 The script does not push over a version the mirror serves. For each chart it
-first pulls that version from the mirror, and all nine are compared before the
+first pulls that version from the mirror, and all are compared before the
 first push:
 
 - The same files: the chart is skipped.
@@ -4047,7 +4139,10 @@ order (the first one: cert-manager v1.20.2 to v1.21.3):
    `deploy/platform/charts-mirror.yaml`: the new version and its upstream
    digest. For an `https` entry that is the `digest` of the version in the
    repository's `index.yaml`; download the `.tgz` from the same repository and
-   check that its sha256 is that value before writing it. The BOM is not
+   check that its sha256 is that value before writing it. For an OCI entry it is
+   the manifest digest of the version. For the two Kamaji entries `version`,
+   `tag`, `appVersion` and `commit` move together, and `vendorVersion` and
+   `vendorDigest` follow the `Chart.lock` of that commit. The BOM is not
    changed: the test allows the manifest to be ahead of the BOM. The pull
    request's dry run fetches the new version, checks its digest and reports it
    as not published yet.
@@ -4073,6 +4168,12 @@ For cert-manager v1.21.3: the manifest pull request was #409, the tag
 `sha256:0f159f17f9ed152737a96aa113f042c43ce1b28061660d14aef7d5c6c2a88600` is
 pinned in both BOM entries; `bom_verify.py` printed `all pins match` for it,
 anonymously, on 2026-11-21.
+
+The tag `charts-mirror-v5` published eight new versions on 2026-12-22:
+cert-manager v1.21.4, cilium 1.19.12, proxmox-csi-plugin 0.5.17, cloudnative-pg
+0.29.2, plugin-barman-cloud 0.9.0, kamaji-etcd 0.19.0, and kamaji and
+kamaji-crds 26.12.4-edge. The BOM pins all of them, so the manifest and the BOM
+are equal; `bom_verify.py` printed `all pins match`, anonymously, on 2026-12-22.
 
 The old version stays published. The script only pulls and pushes, the
 workflow has no step that deletes a package version, and a version that
@@ -4128,7 +4229,11 @@ gate) fails when the version resolves to another digest. ArgoCD still pulls by
 version, so between two checks it would install the replaced chart.
 
 Licences of the mirrored charts (the `LICENSE` file at the head of each upstream
-repository, read on 2026-11-16; for Kamaji also at the pinned commit). All are
+repository, read on 2026-11-16; for Kamaji also at the pinned commit). Read
+again on 2026-12-22 for the eight charts whose version moved, at the head of the
+repository and at the tag of the new version, and for mariadb-operator at the
+tag `26.10.2`. mariadb-operator is MIT, which allows redistribution when the
+copyright and licence text are kept; the others are
 Apache-2.0, which allows redistribution, also of a modified work when the
 licence is given, the change is stated and a `NOTICE` is kept (section 4). The
 script refuses a manifest entry whose `licence` is not Apache-2.0 or MIT; the
@@ -4141,22 +4246,24 @@ value is typed by a person, not detected.
 | cilium | <https://github.com/cilium/cilium> | `LICENSE`, from upstream. |
 | metallb | <https://github.com/metallb/metallb> | None. Republished as upstream ships it. |
 | cloudnative-pg | <https://github.com/cloudnative-pg/charts> | `LICENSE`, from upstream. |
+| plugin-barman-cloud | <https://github.com/cloudnative-pg/charts> | `LICENSE`, from upstream. |
 | proxmox-csi-plugin | <https://github.com/sergelogvinov/proxmox-csi-plugin> | None. Republished as upstream ships it. |
 | kamaji-etcd | <https://github.com/clastix/kamaji-etcd> | `LICENSE`, from upstream. |
 | kamaji-crds | <https://github.com/clastix/kamaji> | `LICENSE` and `NOTICE`, added by the mirror from the pinned commit. |
 | kamaji | <https://github.com/clastix/kamaji> | `LICENSE` and `NOTICE`, added by the mirror from the pinned commit. |
+| mariadb-operator | <https://github.com/mariadb-operator/mariadb-operator> | None. Republished as upstream ships it. |
 
 Each upstream repository has a `LICENSE` file at its root; the link above is
-where a recipient of an archive without one finds the licence. Of the eight
+where a recipient of an archive without one finds the licence. Of these
 repositories only `clastix/kamaji` has a `NOTICE` file.
 
 Open, for the owner to decide:
 
-- Four archives (argo-cd, cert-manager, metallb, proxmox-csi-plugin) are
+- Five archives (argo-cd, cert-manager, metallb, proxmox-csi-plugin, mariadb-operator) are
   republished byte for byte without a licence file, because adding one would
   change the archive and its sha256 would no longer equal upstream's.
   Section 4(a) asks that recipients get a copy of the licence. Whether this
-  table is enough, or whether these four should be repackaged with a `LICENSE`
+  table is enough, or whether these five should be repackaged with a `LICENSE`
   like the Kamaji charts (and then pinned by the mirror's digest only), is not
   decided.
 

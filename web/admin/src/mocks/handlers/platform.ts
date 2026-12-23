@@ -11,7 +11,7 @@
 // upgradek3s (the same, and the move also replaces the seed's k3s: the plan blocks with seed_backup_missing until the apply says seedBackupTaken) |
 // upgradek8s (the same, and the move names the next Kubernetes patch: the plan has two parts, the platform part blocked by node_image_missing until the seed part has run) |
 // replace (the same, with an unfinished upgrade toward the release of an earlier ProxCloud: the plan also offers the move to this one's in its place) |
-// onenode (nothing saved, and the provider has one node, pve1, with 32 GiB of which 24 are free: the presets on a small site) |
+// onenode (nothing saved, and the provider has one node, pve1, with 36 GiB of which 28 are free: the presets on a small site) |
 // sandboxes (nothing saved; the settings offer sandboxes, as this release's BOM has the sandbox chart: the same as none) |
 // nosandboxes (nothing saved, and this release's BOM has no sandbox chart, as every release before 0.12.0: the settings offer none) |
 // sandboxready (ready, with a shared sandbox group a run built and its sandbox provider, disabled: the first check of its release gates finds the VM firewall gate open, the second finds every gate holding) |
@@ -24,6 +24,7 @@
 import { ApiError } from "@/lib/api"
 import { on } from "../router"
 import { db } from "../db"
+import { blockVolumesCheck, mintGateway, mockBlockVolumes, proxmoxBlockVolumes } from "./blockVolumes"
 
 type Doc = Record<string, any>
 
@@ -49,10 +50,12 @@ export const publishAllState: Record<string, Record<string, number>> = {}
 export const mockPlatform = {
   enabled: preset !== "disabled",
   installations: [] as Doc[],
-  secrets: {} as Record<string, { capi?: boolean; csi?: boolean; enrolledAt?: number; sandboxCert?: Doc; storeCert?: Doc; storeAcme?: boolean }>, // which secrets are stored (and when the last enrollment line was printed, and what the stored certificate says); never their values
+  secrets: {} as Record<string, { capi?: boolean; csi?: boolean; enrolledAt?: number; sandboxCert?: Doc; storeCert?: Doc; storeAcme?: boolean; storeRoots?: boolean }>, // which secrets are stored (and when the last enrollment line was printed, and what the stored certificate says); never their values
   runs: [] as Doc[],
   applies: 0,
   synced: false, // a provider sync ran (handlers/setup.ts): the isolation preset's check passes after it
+  leftStoreVolume: "", // a volume an earlier store left in the platform cluster: the row object-store-claims fails on it
+  machines: {} as Record<string, number>, // the machines of an autoscaled group, as its autoscaler left them
   probes: {} as Record<string, Doc>, // the last tenant path test per installation; it ends two reads after its start
 }
 
@@ -72,6 +75,7 @@ function strict(v: unknown, shape: Shape, at = "") {
     else if (want !== true) strict(x, want, `${at}${k}.`)
   }
 }
+const AUTOSCALE: Shape = { enabled: true, min: true, max: true }
 const MACHINE: Shape = { node: true, nodes: true, replicas: true, cores: true, memoryMiB: true, diskGiB: true }
 const OBJECT_STORE: Shape = {
   enabled: true, tenantSizeGiB: true, internalCapacityGiB: true, storageProfile: true,
@@ -91,13 +95,31 @@ function storeBlocked(row: Doc) {
   return storeRecords(row)
 }
 
-// As Spec.PreserveObjectStore: a save may add the block, enabled or not. After that it never switches the pair on or
-// off (off takes an approval this page does not send) and changes the tls sub-object of an enabled one only.
-function preserveStores(spec: Doc, old?: Doc) {
-  const request = spec.objectStore
+// Installation.StoreHeldBy: what shows that a run built the stores, or may have. Empty: the saved block is free.
+function storeHeldBy(row: Doc): string[] {
+  const st = row.status
+  return [
+    ...(st.storeClaims ? ["a run's claim journal (status.storeClaims)"] : []),
+    ...(st.components ?? []).filter((c: Doc) => isStore(c.name)).map((c: Doc) => `the recorded component ${c.name}`),
+    ...(st.volumes ?? []).filter((v: Doc) => isStore(v.component)).map((v: Doc) => `the recorded volume ${v.pvc}`),
+    ...(st.storeBootstrapDone ? ["a run reached the internal store (status.storeBootstrapDone)"] : []),
+    ...(st.objectStore ? ["the store gateway's certificate state (status.objectStore)"] : []),
+    ...(st.providers?.objectStorage ? [`the object storage provider ${st.providers.objectStorage}`] : []),
+    ...(mockPlatform.secrets[row.id]?.storeRoots ? ["a run reached the stage that creates the stores (their root credentials exist)"] : []),
+  ]
+}
+
+// As Spec.PreserveObjectStore. A block that nothing holds is taken back by a save without it, switched off or on, and
+// changed. A held one is never dropped, switched on or off (off takes an approval this page does not send), and only the
+// tls sub-object of an enabled one changes.
+function preserveStores(spec: Doc, row: Doc = { spec: {}, status: {} }) {
+  const request = spec.objectStore, heldBy = storeHeldBy(row)
+  const old = heldBy.length || (request && !request.enabled && !row.spec.objectStore?.enabled) ? row.spec.objectStore : undefined
+  const refused = `${STORE_MESSAGE}. A run built the stores, or may have: ${heldBy.join("; ")}`
+  if (old && !request) throw fail(409, PRESERVED, `${refused}. Leaving spec.objectStore out does not remove it: send it as it is stored, or, to give up what the stores hold, {"enabled": false} with deleteData "${DELETE_DATA}"`)
   if (old && request && (Boolean(old.enabled) !== Boolean(request.enabled) ||
     (old.enabled && Object.keys(OBJECT_STORE).some((k) => k !== "tls" && old[k] !== request[k])))) {
-    throw fail(409, PRESERVED, STORE_MESSAGE)
+    throw fail(409, PRESERVED, refused)
   }
   if (old) {
     // Only the tls sub-object may change on an enabled block; every other field keeps the stored value.
@@ -114,14 +136,14 @@ const INSTALLATION: Shape = {
   name: true, preset: true, serviceId: true, provisionedBy: true, layout: true, rev: true,
   spec: {
     objectStore: OBJECT_STORE,
-    sandbox: { placement: true, nodes: true, count: true, cores: true, memoryMiB: true, diskGiB: true, nodeRange: true, dns: true, proxyAddress: true, domain: true,
-      tls: { mode: true }, system: { nodes: true, count: true, cores: true, memoryMiB: true, diskGiB: true },
+    sandbox: { placement: true, nodes: true, count: true, autoscale: AUTOSCALE, cores: true, memoryMiB: true, diskGiB: true, nodeRange: true, dns: true, proxyAddress: true, domain: true,
+      tls: { mode: true }, system: { nodes: true, count: true, autoscale: AUTOSCALE, cores: true, memoryMiB: true, diskGiB: true },
       functions: { enabled: true, portalURL: true, portalCA: true } },
     pveApiUrl: true, storage: { boot: true, iso: true, import: true },
     network: { mode: true, bridge: true, vlan: true, prefix: true, gateway: true, dns: true, mtu: true },
     seed: { mode: true, pool: true, node: true, address: true, cores: true, memoryMiB: true, diskGiB: true, sshKeys: true, apiSources: true },
     clusters: [{ name: true, roles: true, endpoint: true, nodeRange: true, metallbRange: true, controlPlane: MACHINE,
-      nodeGroups: [{ name: true, nodes: true, count: true, cores: true, memoryMiB: true, diskGiB: true }] }],
+      nodeGroups: [{ name: true, nodes: true, count: true, autoscale: AUTOSCALE, cores: true, memoryMiB: true, diskGiB: true }] }],
     nodeImage: { mode: true, templates: true },
     tenants: { attach: true },
     access: { argocd: { address: true, sources: true } },
@@ -153,8 +175,9 @@ const bom = {
     { name: "proxmox-csi", cluster: "workload", wave: 1, group: "all", chart: { version: "0.3.12", digest: "sha256:44dd55ee66ff77008899aabbccddeeff0011223344556677889900aabb1122cc" } },
     { name: "kamaji", cluster: "workload", wave: 2, group: "kamaji", chart: { version: "1.0.0", digest: "sha256:55ee66ff77008899aabbccddeeff0011223344556677889900aabb1122cc33dd" } },
     { name: "cloudnative-pg", cluster: "workload", wave: 2, group: "dbaas", chart: { version: "0.26.0", digest: "sha256:66ff77008899aabbccddeeff0011223344556677889900aabb1122cc33dd44ee" } },
-    // The cluster chart, last so that the rows above keep their places: 0.1.14 builds one or three control plane machines.
-    { name: "pc-platform", cluster: "seed", wave: 3, group: "", chart: { version: "0.1.14", digest: "sha256:77008899aabbccddeeff0011223344556677889900aabb1122cc33dd44ee55ff" } },
+    // The cluster chart, last so that the rows above keep their places: 0.1.14 builds one or three control plane machines,
+    // 0.2.0 autoscales groups.
+    { name: "pc-platform", cluster: "seed", wave: 3, group: "", chart: { version: "0.2.0", digest: "sha256:77008899aabbccddeeff0011223344556677889900aabb1122cc33dd44ee55ff" } },
   ],
 }
 const bomRef = { release: bom.release, sha256: bom.sha256 }
@@ -182,7 +205,7 @@ const SANDBOX_PROVIDER = "svc-sandbox-01"
 // The mock API's PROXCLOUD_SELF_API_BASE_URL: what the save fills in for functions that name no portal URL.
 const SELF_API_URL = "https://cloud.example.org"
 const SANDBOX_SPEC = { placement: "shared", nodes: ["pve1"], count: 1, cores: 2, memoryMiB: 4096, diskGiB: 40, nodeRange: "10.90.0.64/28", proxyAddress: "10.90.0.140", domain: "sbx.example.org", tls: { mode: "selfsigned" } }
-if (preset === "onenode") db.proxmoxAuthResult.nodes = [{ node: "pve1", status: "online", maxmem: 32 * 2 ** 30, mem: 8 * 2 ** 30 }]
+if (preset === "onenode") db.proxmoxAuthResult.nodes = [{ node: "pve1", status: "online", maxmem: 36 * 2 ** 30, mem: 8 * 2 ** 30 }]
 
 const SCHEDULER_NOTE = "The job scheduler is off. Until it is on, a tenant cannot delete a project, the state of clusters, databases and servers is refreshed only when an operator runs a provider sync, and no usage is charged or billed. Turn it on where ProxCloud is installed: ./proxcloud-up.sh install --scheduler on a Compose install, PROXCLOUD_JOBS_SCHEDULER_ENABLED=true for the API elsewhere. It starts charging usage on a timer, so set the prices first."
 
@@ -198,6 +221,7 @@ const view = (in_: Doc) => {
   // The function presets are a site with the job scheduler on: functions cannot be switched on without it.
   return { ...in_, ...(functionsBuilt ? {} : { schedulerNote: SCHEDULER_NOTE }), credentials: { ...(sec.capi ? { capi: { tokenId: "capmox@pve!capi" } } : {}), ...(sec.csi ? { csi: { tokenId: "csi@pve!csi" } } : {}) },
     ...(sec.sandboxCert || sec.storeCert ? { certificates: { ...(sec.sandboxCert ? { sandbox: sec.sandboxCert } : {}), ...(sec.storeCert ? { "s3-gateway": sec.storeCert } : {}) } } : {}),
+    ...(storeHeldBy(in_).length ? { objectStoreHeldBy: storeHeldBy(in_) } : {}),
     ...(sec.storeAcme ? { storeAcme: { provider: "cloudflare", stored: true } } : {}) }
 }
 const activeRun = (id: string) => mockPlatform.runs.find((r) => r.installationId === id && !TERMINAL.includes(tick(r).state))
@@ -241,12 +265,24 @@ function tick(run: Doc): Doc {
     if (i > at) break
     Object.assign(s, { startedAt: t(i), deadline: t(i + 1800), progress: PROGRESS[s.id] })
     if (s.id === "validate") s.items = checks(in_).map((c) => ({ id: c.id, state: c.status, message: c.message }))
-    if (s.id === "validate" && storeMissing(in_)) {
-      Object.assign(s, { state: "failed", finishedAt: t(i + 1), code: "preflight_failed", message: "Failed checks: object-store." })
+    const failed = storeMissing(in_) ? "object-store" : claimsInWay(in_) ? "object-store-claims" : ""
+    if (s.id === "validate" && failed) {
+      Object.assign(s, { state: "failed", finishedAt: t(i + 1), code: "preflight_failed", message: `Failed checks: ${failed}.` })
       end("failed", "failed", s.code, s.message)
       return run
     }
+    if (s.id === "workload-platform" && in_.spec.objectStore?.enabled) (mockPlatform.secrets[in_.id] ??= {}).storeRoots = true
     if (s.id === "seed-vm") s.receipt = { vmid: 9100, name: `pc-seed-${in_.id}`, generation: 1 }
+    if (s.id === "register" && !s.items) { // a first install makes the gateway token; a later run only reports
+      const provider = db.services.find((x) => x.id === in_.serviceId)!
+      if (mockBlockVolumes.gateway && !in_.status.bom) mintGateway(provider)
+      const { available, message } = proxmoxBlockVolumes(provider)
+      s.items = [{ id: "block-volumes", state: available ? "done" : "warn", message }]
+    }
+    if (s.id === "remove-seed") s.items = [
+      { id: "token-capi", state: "deleted", message: "The token capmox@pve!capi carries the comment proxcloud:pi-00000001 of this installation: it was deleted." },
+      { id: "token-csi", state: "deleted", message: "The token csi@pve!csi carries the comment proxcloud:pi-00000001 of this installation: it was deleted." },
+    ]
     if (s.id === run.failAt) {
       Object.assign(s, { state: "failed", finishedAt: t(i + 1), retries: 3, code: "seed_api_unreachable", message: `The seed's API at ${in_.spec.seed.address}:6443 did not answer in time: dial tcp: i/o timeout.` })
       end("failed", "failed", s.code, s.message)
@@ -324,7 +360,8 @@ function ready(in_: Doc) {
   offerVersion(in_, k8s)
   Object.assign(in_.status, {
     phase: "ready", bom: in_.status.bom ?? bomRef, // an apply without a target stays on the installed release; tick moves an upgrade
-    clusters: [{ name: "pc-platform", namespace: "pc-platform", endpoint: in_.spec.clusters[0].endpoint, kubernetesVersion: bom.kubernetes.version, ...(in_.spec.clusters[0].controlPlane.replicas > 1 ? { controlPlaneReplicas: in_.spec.clusters[0].controlPlane.replicas } : {}), argocdTokenExpiresAt: new Date(Date.now() + 365 * 86_400_000).toISOString() }],
+    clusters: [{ name: "pc-platform", namespace: "pc-platform", endpoint: in_.spec.clusters[0].endpoint, kubernetesVersion: bom.kubernetes.version, ...(in_.spec.clusters[0].controlPlane.replicas > 1 ? { controlPlaneReplicas: in_.spec.clusters[0].controlPlane.replicas } : {}),
+      ...builtNow(in_), argocdTokenExpiresAt: new Date(Date.now() + 365 * 86_400_000).toISOString() }],
     components: bom.components.filter((c) => in_.spec.objectStore?.enabled || !STORES.some((s) => s.name === c.name)).map((c) => ({ name: c.name, cluster: c.cluster, version: c.chart.version, managed: true })),
     providers: { kubernetes: k8s, database: dbs },
   })
@@ -335,31 +372,82 @@ function ready(in_: Doc) {
   else { delete in_.status.argocdUrl; delete in_.status.argocdSources }
 }
 
+// The groups of an installation by name, with the sandbox machines, and the machines each has now: an autoscaled one keeps
+// what mockPlatform.machines says (a spec sets it), within its limits; a fixed one has its count.
+const allGroups = (spec: Doc): Doc[] => [...spec.clusters[0].nodeGroups,
+  ...(spec.sandbox && spec.sandbox.placement !== "off" ? [{ ...spec.sandbox, name: "sandbox" }, ...(spec.sandbox.system ? [{ ...spec.sandbox.system, name: "sandbox-system" }] : [])] : [])]
+const machinesNow = (g: Doc, built?: Doc): number => (built ? Math.min(built.max, Math.max(mockPlatform.machines[g.name] ?? 0, built.min)) : g.count)
+const builtOf = (in_: Doc, name: string): Doc | undefined => in_.status.clusters?.[0]?.autoscale?.[name]
+const atMin = (g: Doc) => (g.autoscale?.enabled ? g.autoscale.min : g.count)
+const atMax = (g: Doc) => (g.autoscale?.enabled ? g.autoscale.max : g.count)
+// What an apply records: a group stays in the record once it was autoscaled, with its count as both limits.
+function builtNow(in_: Doc): Doc {
+  const groups = allGroups(in_.spec).filter((g) => g.autoscale?.enabled || builtOf(in_, g.name))
+  return groups.length ? { autoscaler: true, autoscale: Object.fromEntries(groups.map((g) => [g.name, { min: atMin(g), max: atMax(g) }])) } : {}
+}
+// Absent keeps what is stored: an older console does not know the block.
+function keepAutoscale(spec: Doc, old: Doc) {
+  const keep = (g?: Doc, was?: Doc) => { if (g && was?.autoscale && !g.autoscale) g.autoscale = structuredClone(was.autoscale) }
+  for (const g of spec.clusters[0].nodeGroups) keep(g, old.clusters[0].nodeGroups.find((o: Doc) => o.name === g.name))
+  keep(spec.sandbox, old.sandbox)
+  keep(spec.sandbox?.system, old.sandbox?.system)
+}
+// The rows autoscale/<group>: the settings against what a run built.
+function autoscaleRows(in_: Doc): { changes: Doc[]; blocking: string[] } {
+  const changes: Doc[] = [], blocking: string[] = []
+  for (const g of allGroups(in_.spec)) {
+    const built = builtOf(in_, g.name), want = g.autoscale?.enabled ? g.autoscale : undefined
+    if (built ? built.min === atMin(g) && built.max === atMax(g) : !want) continue
+    const running = machinesNow(g, built), share = want && Math.floor(want.max / g.nodes.length)
+    let why = ""
+    if (built && want && Math.ceil(running / g.nodes.length) > share) {
+      why = `Node ${g.nodes[0]} runs ${Math.ceil(running / g.nodes.length)} machines of group ${g.name} and its share of the new maximum is ${share}. Lower the minimum first, wait until the autoscaler has removed what is not needed, then lower the maximum.`
+      blocking.push(`autoscale/${g.name}: ${why}`)
+    }
+    const text = (lo: number, hi: number) => (lo === hi ? `${lo} machines` : `${lo} to ${hi} machines`)
+    changes.push({ cluster: "pc-platform", name: `autoscale/${g.name}`, ...(built ? { from: text(built.min, built.max) } : {}), to: text(atMin(g), atMax(g)), class: "chart", stage: "cluster", ...(why ? { blocking: why } : {}),
+      impact: want ? `The group runs between ${want.min} and ${want.max} machines. Machines are added when pods do not fit and removed when they are not needed. No machine is replaced by this apply. The memory up to the maximum is held on its nodes, also against customers' servers and clusters.`
+        : `The group becomes ${g.count} machines, spread evenly over its nodes. ${running} run now. Machines above that are drained and removed; Cluster API chooses them, whatever runs there.` })
+  }
+  return { changes, blocking }
+}
+
 // The capacity row (internal/platformlife/capacity.go), with the nodes' free memory in place of the scheduler's count:
 // a node without room for its machines and the control plane's one more of an update fails the row before the first
-// install and warns after it; one without room for the groups' spare machines as well warns. Absent while the CAPI
-// token is not stored.
+// install and warns after it; one without room for a maximum no run has built fails it, before and after; one without
+// room for the groups' spare machines as well warns. Absent while the CAPI token is not stored.
 function capacity(in_: Doc, stored: boolean): Doc[] {
   if (!stored) return []
-  const planned: Record<string, number> = {}, spare: Record<string, number> = {}
+  const planned: Record<string, number> = {}, spare: Record<string, number> = {}, grown: Record<string, number> = {}
   const add = (node: string, n: number, mib: number) => { planned[node] = (planned[node] ?? 0) + n * mib }
   const c = in_.spec.clusters[0]
   add(in_.spec.seed.node, 1, in_.spec.seed.memoryMiB)
   add(c.controlPlane.node, (c.controlPlane.replicas || 1) + 1, c.controlPlane.memoryMiB)
   for (const g of c.nodeGroups) g.nodes.forEach((n: string, i: number) => {
-    add(n, Math.floor(g.count / g.nodes.length) + (i < g.count % g.nodes.length ? 1 : 0), g.memoryMiB)
+    const share = (count: number) => Math.floor(count / g.nodes.length) + (i < count % g.nodes.length ? 1 : 0)
+    add(n, share(atMin(g)), g.memoryMiB)
+    grown[n] = (grown[n] ?? 0) + (share(atMax(g)) - share(atMin(g))) * g.memoryMiB
     spare[n] = (spare[n] ?? 0) + g.memoryMiB
   })
   const short: string[] = [], tight: string[] = []
+  const unbuilt = autoscaleRows(in_).changes.length > 0
+  let refused = false
   for (const [node, mib] of Object.entries(planned).sort()) {
     const at = (db.proxmoxAuthResult.nodes as Doc[]).find((n) => n.node === node)
     const room = at ? Math.floor((at.maxmem - at.mem) / 2 ** 20) : 0
+    const lack = grown[node] ? (mib + grown[node] - room) / 1024 : 0
+    if (mib <= room && lack > 0 && unbuilt) {
+      refused = true
+      short.push(`Node ${node} has room for the minimum and not for the maximum of the groups that autoscale: ${lack} GiB short. The maximum is held on the node, also against customers' servers: lower it or make room.`)
+      continue
+    }
+    if (mib <= room && lack > 0) tight.push(`Node ${node} no longer has room for the maximum of the groups that autoscale: ${lack} GiB short. They may stop growing before it.`)
     if (mib > room) short.push(`Node ${node}: the settings place ${mib / 1024} GiB of memory there, and ${room / 1024} GiB can be reserved.`)
     else if (mib + (spare[node] ?? 0) > room) tight.push(`Node ${node} holds the machines (${mib / 1024} GiB of ${room / 1024} GiB), and not the spare machine of every group on it as well (${(spare[node] ?? 0) / 1024} GiB more): a change that replaces a group's machines there needs that room, or the new machine is refused and not tried again.`)
   }
   if (!short.length && tight.length) return [{ id: "capacity", status: "warn", message: tight.join("\n") }]
   if (!short.length) return [{ id: "capacity", status: "ok", message: "Every node has the memory for its machines and their spares during an update." }]
-  return [{ id: "capacity", status: in_.status.bom ? "warn" : "fail", message: `${short.join("\n")}\nA machine that does not fit is refused and not tried again, at the install or at the first update of the control plane.` }]
+  return [{ id: "capacity", status: in_.status.bom && !refused ? "warn" : "fail", message: `${short.join("\n")}\nA machine that does not fit is refused and not tried again, at the install or at the first update of the control plane.` }]
 }
 
 // offerVersion is platformlife.NodeImageLine and OfferVersion over the mock's publish-all state: the BOM's version is
@@ -382,6 +470,10 @@ function offerVersion(in_: Doc, serviceId: string) {
 
 // Preflight.objectStoreChecks reads the installed BOM, also while an upgrade runs.
 const storeMissing = (in_: Doc) => !!in_.spec.objectStore?.enabled && in_.status.bom?.sha256 === previous.sha256 && !previous.components.some((c) => c.name === "objectstore")
+
+// Preflight.storeClaimsCheck: before the first enable, a volume in the way of the stores' claims.
+const claimsUnsent = (in_: Doc) => !!in_.spec.objectStore?.enabled && !!in_.status.bom && !storeMissing(in_) && !in_.status.storeClaims
+const claimsInWay = (in_: Doc) => claimsUnsent(in_) && !!mockPlatform.leftStoreVolume
 
 function checks(in_: Doc): Doc[] {
   const sec = mockPlatform.secrets[in_.id] ?? {}
@@ -410,7 +502,10 @@ function checks(in_: Doc): Doc[] {
     row("boot-store", true, `The boot store ${in_.spec.storage.boot} exists and takes disk images.${both ? " It holds no disk of a VM that is not the platform's." : " Whether it also holds other VMs' disks is read once the token csi@pve!csi is stored."}`, ""),
     row("pve-api-rule", true, in_.status.bom ? "The cluster firewall lets the seed and the node range reach the Proxmox API." : "Install writes the cluster firewall rule that lets the seed and the node range reach the Proxmox API, before the seed is made. Nothing to do by hand.", ""),
     row("images", true, "Neither BOM image is on the blocklist.", ""),
+    blockVolumesCheck(in_),
     ...(in_.spec.objectStore?.enabled ? [{ id: "object-store-copy", status: "warn", message: "Both stores are kept on this platform's own storage. There is no copy outside the host: if that storage is lost, so are they. Keep a copy elsewhere if you need one." }] : []),
+    ...(claimsUnsent(in_) ? [row("object-store-claims", !claimsInWay(in_), "No claim or volume in the platform cluster is in the way of the two stores' own.",
+      `${STORE_MESSAGE}. The workload already holds claims or volumes under the store namespaces, or that a store's claim could bind, without a claim journal: volume ${mockPlatform.leftStoreVolume}.`)] : []),
     ...(storeMissing(in_) ? [{ id: "object-store", status: "fail", message: "The BOM declares no object store route: platform: S3 needs the gateway and both object stores" }] : []),
     ...(storeBlocked(in_) ? [{ id: PRESERVED, status: "fail", message: STORE_MESSAGE }] : []),
     // FunctionsPortalCheck: present while the settings ask for functions.
@@ -560,7 +655,8 @@ on("GET /admin/platform/installations/:id", ({ params, query }) => {
   if (preset === "silent") return { data: { ...view(in_), live: { phase: "degraded", components: [], code: "seed_api_unreachable", error: "The seed's API at https://10.90.0.5:6443 does not answer. The record still says ready: nothing stores this state. The platform cluster and what runs on it keep running, but an apply or a Remove waits on the seed and then fails. Check that seed VM 9100 runs on pve1 and open its console (qm terminal 9100): the guide's section 'When the seed does not answer' has the steps." } } }
   const components = (in_.status.components as Doc[]).map((c) => ({ name: c.name, cluster: c.cluster, sync: "Synced", health: "Healthy" }))
   if (preset === "degraded") Object.assign(components[2], { sync: "OutOfSync", health: "Progressing" })
-  return { data: { ...view(in_), live: { phase: preset === "degraded" ? "degraded" : "ready", components } } }
+  return { data: { ...view(in_), live: { phase: preset === "degraded" ? "degraded" : "ready", components,
+    ...(in_.status.clusters[0].autoscaler ? { groups: Object.fromEntries(allGroups(in_.spec).map((g) => [g.name, machinesNow(g, builtOf(in_, g.name))])) } : {}) } } }
 })
 
 on("PUT /admin/platform/installations/:id", ({ params, opts }) => {
@@ -639,7 +735,8 @@ on("PUT /admin/platform/installations/:id", ({ params, opts }) => {
   // same for the API address and the node range).
   const [was, is] = [in_.spec.seed.address, b.spec.seed?.address]
   const spec = structuredClone(b.spec)
-  preserveStores(spec, in_.spec.objectStore)
+  preserveStores(spec, in_)
+  keepAutoscale(spec, in_.spec)
   Object.assign(in_, { name: b.name, spec, rev: in_.rev + 1, updatedAt: now() })
   return { data: was === is ? view(in_) : { ...view(in_), siteChanges: { blockedCidrs: [`${is}/32`], blockedCidrsRemoved: [`${was}/32`] } } }
 })
@@ -769,18 +866,20 @@ on("GET /admin/platform/installations/:id/plan", ({ params }) => {
     impact: "The platform cluster's ArgoCD restarts: tenant clusters and databases keep running, their status in the consoles is stale for the restart. " +
       (argo ? `MetalLB announces ${argo.address} on the platform network. Only ${argo.sources.join(", ")} are let in. The certificate is self-signed (ArgoCD's own): the browser warns once.`
         : "MetalLB no longer announces the address and ArgoCD answers inside the cluster only, over plain HTTP, as before the address was set.") }] : []
-  return { data: { installed, target: bomRef, changes, blocking: [] } }
+  const autoscale = installed ? autoscaleRows(in_) : { changes: [], blocking: [] }
+  return { data: { installed, target: bomRef, changes: [...changes, ...autoscale.changes], blocking: autoscale.blocking } }
 })
 
 // The plan of the move from the previous release to this one, as platformlife.Classify answers it: the preset
-// "upgrade" differs in the product's own charts alone, "previous" also in a third-party chart, which refuses it.
+// "upgrade" differs in the product's own charts alone, "previous" also in a third-party chart not on the move
+// allow-list (metallb), which refuses it.
 // stale: an upgrade toward another release than this one's has started and not finished. With `replace` the plan is
 // the move to this release in its place.
 const stale = (in_: Doc) => !!in_.status.targetBom && in_.status.targetBom.sha256 !== bom.sha256
 function upgradePlan(in_: Doc, replace = false) {
   const release = { name: "release", from: previous.release, to: bom.release, class: "record only", impact: "Nothing is synced for it: the platform's record and the labels of its objects name the new release." }
   const chart = { cluster: "workload", name: "platform", from: "0.1.2", to: "0.1.3", class: "chart", stage: "workload-platform", wave: 3, impact: "The Application moves to the new chart version. ArgoCD syncs only the objects the new chart renders differently, and starts no sync when there is none. No pod of a tenant restarts." }
-  const cilium = { cluster: "workload", name: "cilium", from: "1.18.15", to: "1.18.16", class: "refused", blocking: "not supported by this release: a third-party chart is upgraded only by a later release (this one moves the product's own charts)" }
+  const refusedChart = { cluster: "workload", name: "metallb", from: "0.15.2", to: "0.15.3", class: "refused", blocking: "not supported by this release: a third-party chart is upgraded only by a later release (this one moves the product's own charts and cert-manager, cilium, cloudnative-pg, plugin-barman-cloud, kamaji-crds, kamaji, kamaji-etcd, mariadb-operator, proxmox-csi-plugin)" }
   const refused = preset !== "upgrade" && preset !== "upgradek3s" && preset !== "upgradek8s" && preset !== "replace"
   // What platformlife.Classify lists for a newer seed.k3s, and the route's seed-backup row with its blocking line.
   const k3s = preset !== "upgradek3s" ? [] : [
@@ -822,8 +921,8 @@ function upgradePlan(in_: Doc, replace = false) {
   return {
     from: { release: previous.release, sha256: previous.sha256 }, to: inProgress ? in_.status.targetBom : bomRef, allowed: !refused, ...(inProgress ? { inProgress } : {}),
     ...(refused || inProgress ? {} : { confirm: `upgrade ${in_.name} to ${bom.release}` }),
-    changes: refused ? [release, chart, cilium] : [release, ...k3s, chart],
-    blocking: refused ? [`workload/cilium: ${cilium.blocking}`] : k3s.length && !inProgress ? [noBackup] : [],
+    changes: refused ? [release, chart, refusedChart] : [release, ...k3s, chart],
+    blocking: refused ? [`workload/metallb: ${refusedChart.blocking}`] : k3s.length && !inProgress ? [noBackup] : [],
     ...(k3s.length && !inProgress ? { seedBackup: { id: "seed-backup", status: "warn", message: `The portal cannot see backups of seed VM ${vmid} on store nas-backup of node pve1, so whether one exists there is not known to it. Proxmox lists a backup only to a token that may back up its VM (VM.Backup) or that manages the store (Datastore.Allocate), and by design the portal's tokens hold neither for the seed VM there: this is no sign that a backup is missing. It can see them on store local and sees none there. Before an upgrade that replaces the seed's k3s, check in Proxmox that there is an archive of this seed VM (VMID ${vmid}), made after this seed VM was created and younger than 24 hours (vzdump ${vmid} makes one), then confirm it when you start the upgrade.` } } : {}),
   }
 }

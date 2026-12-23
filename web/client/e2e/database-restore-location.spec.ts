@@ -5,10 +5,10 @@ const historyLink = "?restore=pc-d-00000002&backup=copy-east"
 const west = { serviceId: "svc-dbaas-1", region: "RegionOne" }
 const east = { serviceId: "svc-dbaas-2", region: "RegionTwo" }
 
-type Scenario = "normal" | "hold" | "duplicate-id" | "duplicate-location" | "duplicate-service" | "missing-service"
+type Scenario = "normal" | "same-name" | "hold" | "duplicate-id" | "duplicate-location" | "duplicate-service" | "missing-service"
   | "missing-region" | "missing-project" | "wrong-project" | "unknown-region" | "no-type" | "disabled"
-  | "missing-version" | "retired-version" | "bad-catalog" | "service-error" | "location-error" | "refused"
-  | "mysql" | "mysql-error" | "mysql-duplicate" | "mysql-retired" | "mariadb" | "ferretdb" | "bad-major" | "duplicate-row"
+  | "missing-version" | "retired-version" | "out-of-support" | "bad-catalog" | "service-error" | "location-error" | "refused"
+  | "mysql" | "mysql-error" | "mysql-duplicate" | "mysql-retired" | "mysql-scheduled" | "mariadb" | "ferretdb" | "bad-major" | "duplicate-row"
   | "bad-ack" | "hold-create" | "disappeared" | "missing-row-id" | "unknown-engine" | "mysql-expired"
 type Trace = {
   writes: unknown[]; lists: unknown[]; release?: () => void; finishRefresh?: () => void; completed?: boolean; reads: number
@@ -32,7 +32,7 @@ async function open(page: Page, scenario: Scenario = "normal", search = historyL
       ...service, id: east.serviceId, databaseEngines: {
         mysql: { versions: ["8.4"] }, mariadb: { versions: ["11.8"] }, ferretdb: { versions: ["2.5"] },
         unknown: { versions: ["17"] },
-        postgresql: { versions: scenario === "retired-version" ? ["18"] : scenario === "bad-catalog" ? "17" : scenario === "bad-major" ? ["17.1"] : ["18", "17"], default: "18" },
+        postgresql: { ...(scenario === "out-of-support" ? { retiredVersions: ["14"] } : {}), versions: scenario === "retired-version" ? ["18"] : scenario === "bad-catalog" ? "17" : scenario === "bad-major" ? ["17.1"] : ["18", "17"], default: "18" },
       },
     }
     function row(id: string, scope: typeof east) {
@@ -58,7 +58,7 @@ async function open(page: Page, scenario: Scenario = "normal", search = historyL
       if (path === `${project}/service`) {
         if (scenario === "service-error") throw new ApiError(503, 503, "Catalog unavailable")
         return { data: [
-          { ...service, id: west.serviceId, databaseEngines: { postgresql: { versions: ["16", "17"] } } },
+          { ...service, id: west.serviceId, databaseEngines: { postgresql: { versions: scenario === "same-name" ? ["18", "17"] : ["16", "17"] } } },
           ...(trace.refresh === "no-service" ? [] : [eastService]), ...(scenario === "duplicate-service" ? [eastService] : []),
         ] }
       }
@@ -76,9 +76,14 @@ async function open(page: Page, scenario: Scenario = "normal", search = historyL
         }
         const first = row("west", west)
         const source = row("east", trace.refresh === "moved" ? west : east)
+        if (scenario === "same-name") {
+          Object.assign(first.data.database, { name: "orders", version: "18" })
+          Object.assign(source.data.database, { name: "orders", status: "DEGRADED", backup: { enabled: true, schedule: "" } })
+        }
         if (scenario.startsWith("mysql")) Object.assign(source.data.database, { engine: "mysql", version: "8.4" })
         if (scenario === "mariadb") Object.assign(source.data.database, { engine: "mariadb", version: "11.8" })
         if (scenario === "ferretdb") Object.assign(source.data.database, { engine: "ferretdb", version: "2.5" })
+        if (scenario === "out-of-support") source.data.database.version = "14"
         if (scenario === "unknown-engine") source.data.database.engine = "unknown"
         if (scenario === "bad-major") source.data.database.version = "17.1"
         if (scenario === "missing-row-id") source.data.database.id = ""
@@ -104,7 +109,7 @@ async function open(page: Page, scenario: Scenario = "normal", search = historyL
       if (path === `${project}/cloud/east/action` && (opts.body as { action?: string })?.action === "LIST_BACKUPS") {
         trace.lists.push({ path, cloud: opts.cloud })
         if (scenario === "mysql-error") throw new ApiError(503, 503, "History failed")
-        const completed = { name: "pc-d-00000002-daily", phase: "Succeeded" }
+        const completed = { name: scenario === "mysql-scheduled" ? "cron-pc-d-00000002-proxcloud-20261220020000-abcde" : "pc-d-00000002-daily", phase: "Succeeded" }
         if (!scenario.startsWith("mysql")) return { data: { result: [{ name: "copy-east", phase: "completed" }] } }
         if (scenario === "mysql-expired" && trace.lists.length > 1) return { data: { result: [] } }
         return { data: { result: [
@@ -134,7 +139,7 @@ async function open(page: Page, scenario: Scenario = "normal", search = historyL
     }
     await page.getByRole("button", { name: "Restore", exact: true, disabled: false }).click()
   } else if (!search) {
-    await expect(page.getByText("orders-east", { exact: true })).toBeVisible()
+    await expect(page.getByText(scenario === "same-name" ? "orders" : "orders-east", { exact: true }).first()).toBeVisible()
     await page.getByRole("button", { name: "Create database", exact: true }).click()
   }
   const dialog = page.getByRole("dialog")
@@ -149,11 +154,11 @@ async function open(page: Page, scenario: Scenario = "normal", search = historyL
 }
 
 const writes = (page: Page) => page.evaluate(() => (window as unknown as { dbRestore: Trace }).dbRestore.writes)
-const expected = (backupName?: string) => [{
+const expected = (backupName?: string, targetTime?: string) => [{
   path: "/project/prj-aurora/cloud", cloud: east,
   body: { type: "DATABASE_CLUSTER", data: {
     name: "orders-recovered", engine: "postgresql", version: "17", replicas: 1, cpu: 1, memoryGiB: 2, storageGiB: 20,
-    restoreFrom: { sourceDatabaseId: "pc-d-00000002", ...(backupName ? { backupName } : {}) },
+    restoreFrom: { sourceDatabaseId: "pc-d-00000002", ...(backupName ? { backupName } : {}), ...(targetTime ? { targetTime } : {}) },
   } },
 }]
 
@@ -181,8 +186,19 @@ test("a late history source selects its own location, engine and version, never 
   await expect(location).toBeEnabled()
 })
 
+test("editing allowed CIDRs explains translated source addresses", async ({ page }) => {
+  await page.goto(`${base}/res-database-cluster-001`)
+  await page.getByRole("tab", { name: "Connection" }).click()
+  await page.getByRole("button", { name: "Allowed CIDRs", exact: true }).click()
+  const dialog = page.getByRole("dialog", { name: "Allowed CIDRs" })
+  await expect(dialog).toContainText("the database sees the translated address, not your server's own")
+})
+
 test("manual restore only lists matching sources and requires an explicit Start empty to change location", async ({ page }) => {
   const { dialog, location, source, version, submit } = await open(page, "normal", "")
+  await expect(dialog).toContainText("Outbound internet access (SNAT)")
+  await expect(dialog).toContainText("the database sees the translated address, not your server's own")
+  await expect(dialog).toContainText("Ask your operator which addresses reach the database")
   await source.click()
   await expect(page.getByRole("option")).toHaveText(["Start empty", "orders-west"])
   await page.getByRole("option", { name: "orders-west" }).click()
@@ -202,6 +218,31 @@ test("manual restore only lists matching sources and requires an explicit Start 
   await submit.click()
   await expect(dialog).toHaveCount(0)
   expect(await writes(page)).toEqual(expected())
+})
+
+test.describe("manual timed restore", () => {
+  test.use({ timezoneId: "Asia/Tokyo" })
+
+  test("keeps the selected location and converts local time for identically named sources", async ({ page }) => {
+    const { dialog, location, source, version, submit } = await open(page, "same-name", "")
+    await source.click()
+    await expect(page.getByRole("option")).toHaveText(["Start empty", "orders"])
+    await page.getByRole("option", { name: "orders" }).click()
+    await expect(version).toHaveText("18")
+    await source.click()
+    await page.getByRole("option", { name: "Start empty" }).click()
+    await location.click()
+    await page.getByRole("option", { name: east.region }).click()
+    await dialog.getByRole("button", { name: "PostgreSQL" }).click()
+    await source.click()
+    await expect(page.getByRole("option")).toHaveText(["Start empty", "orders"])
+    await page.getByRole("option", { name: "orders" }).click()
+    await expect(version).toHaveText("17")
+    await dialog.getByLabel(/Recover to/).fill("2026-12-02T09:30")
+    await submit.click()
+    await expect(dialog).toHaveCount(0)
+    expect(await writes(page)).toEqual(expected(undefined, "2026-12-02T00:30:00.000Z"))
+  })
 })
 
 for (const scenario of ["duplicate-id", "duplicate-location", "duplicate-service", "missing-service", "missing-region",
@@ -318,6 +359,30 @@ for (const named of [true, false]) {
   })
 }
 
+test("MySQL offers its scheduled runs and no recovery time", async ({ page }) => {
+  const scheduled = "cron-pc-d-00000002-proxcloud-20261220020000-abcde"
+  const { dialog, submit } = await open(page, "mysql-scheduled", "/east")
+  await expect(dialog.getByText(scheduled)).toBeVisible()
+  await expect(submit).toBeEnabled()
+  await expect(dialog.getByLabel(/Recover to/)).toHaveCount(0)
+  await submit.click()
+  await expect.poll(() => writes(page)).toMatchObject([{ cloud: east, body: { data: { restoreFrom: { sourceDatabaseId: "pc-d-00000002", backupName: scheduled } } } }])
+})
+
+test("a version out of support restores, but is not offered for a new database", async ({ page }) => {
+  const { dialog, version, submit } = await open(page, "out-of-support")
+  await expect(version).toHaveText("14")
+  await submit.click()
+  await expect(dialog).toHaveCount(0)
+  expect(await writes(page)).toMatchObject([{ cloud: east, body: { data: { engine: "postgresql", version: "14", restoreFrom: { sourceDatabaseId: "pc-d-00000002" } } } }])
+  await page.getByRole("button", { name: "Create database", exact: true }).click()
+  await dialog.getByRole("combobox", { name: "Location" }).click()
+  await page.getByRole("option", { name: east.region }).click()
+  await dialog.getByRole("button", { name: "PostgreSQL" }).click()
+  await version.click()
+  await expect(page.getByRole("option")).toHaveText(["18", "17"])
+})
+
 for (const [scenario, name] of [["mysql", "pc-d-00000002-running"], ["mysql", "pc-d-00000001-other"], ["mysql-duplicate", "pc-d-00000002-daily"], ["mysql-retired", "pc-d-00000002-daily"], ["mysql-error", "pc-d-00000002-daily"]] as const) {
   test(`MySQL refuses unconfirmed restore ${scenario}/${name}`, async ({ page }) => {
     const { dialog, submit } = await open(page, scenario, `?restore=pc-d-00000002&backup=${name}`)
@@ -330,6 +395,8 @@ for (const [scenario, name] of [["mysql", "pc-d-00000002-running"], ["mysql", "p
 for (const [engine, version] of [["mariadb", "11.8"], ["ferretdb", "2.5"]] as const) {
   test(`the ${engine} backup link keeps the originating location`, async ({ page }) => {
     const { submit, dialog } = await open(page, engine)
+    // MariaDB lands on a backup; FerretDB replays the archive.
+    await expect(dialog).toContainText(engine === "mariadb" ? "Leave empty to restore the newest backup" : "Leave empty to recover everything")
     await submit.click()
     await expect(dialog).toHaveCount(0)
     expect(await writes(page)).toMatchObject([{ cloud: east, body: { data: { engine, version, restoreFrom: { sourceDatabaseId: "pc-d-00000002" } } } }])

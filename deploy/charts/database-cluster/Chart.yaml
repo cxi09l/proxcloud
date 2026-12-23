@@ -60,4 +60,24 @@ type: application
 # 0.5.3 passes path-style addressing to barman-cloud-restore for base data,
 # not just WAL. Requires an ObjectStore CRD with data.restoreAdditionalCommandArgs.
 # FerretDB recovery reads the source CNPG server <id>-pg inside the <id> folder.
-version: 0.5.3
+#
+# 0.6.0 adds postgresql.osBase: the PostgreSQL images on Debian 13 (18.7, 17.12, 16.16, 15.20, pinned by digest),
+# which the portal sets on a NEW database. Without the key the image is the one 0.5.1 to 0.5.3 render, so an existing
+# database that takes this chart keeps its image and does not restart for it. See
+# docs/managed-postgresql-version-baseline.md.
+#
+# 0.6.1 sets smartShutdownTimeout: 5 on a CloudNativePG Cluster (postgresql, and
+# the backend of ferretdb), so a planned restart does not wait three minutes for
+# pooled connections, and puts ScheduledBackup and Backup in sync wave 1, so the
+# first backup starts once the restart that adds the plugin's sidecar is over.
+# An existing database that takes it does not restart. The portal must end a sync
+# that waits for wave 0 when it writes a newer change (dbaas.PatchDatabaseApp).
+#
+# 0.6.2 annotates the pods of a database that an eviction would stop (one instance)
+# or that no PodDisruptionBudget protects (mysql, opensearch) with
+# cluster-autoscaler.kubernetes.io/safe-to-evict: "false", so an autoscaled node
+# group keeps their node. Not for valkey, whose CRD has no pod annotations. An
+# existing database takes it by a chart bump, which restarts the pods of every
+# engine but the CloudNativePG ones (postgresql, ferretdb). The bump also restarts
+# the HAProxy of every mariadb: its checksum/config follows the chart version.
+version: 0.6.2

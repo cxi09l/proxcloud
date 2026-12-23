@@ -41,6 +41,7 @@ type JobStore interface {
 type RunState interface {
 	Load(ctx context.Context, runID string) (*Run, *Installation, *Secrets, error)
 	Mutate(ctx context.Context, runID string, fn func(*Run, *Installation, *Secrets) error) error
+	LegBridges(ctx context.Context, c *pve.Client) (map[string]string, error)
 }
 
 // Imports is what stage 2 uses of Template updates (TemplateUpdates in production).
@@ -94,7 +95,8 @@ type Runner struct {
 	Disable  func(ctx context.Context, installationID string) error
 	// SandboxSite writes on the installation's Proxmox provider what makes its sync fence the sandbox machines
 	// (SandboxSite), or takes it away (a nil Config). ErrProviderConflict when the provider holds a sandbox pool or a
-	// sandbox network that is not this installation's. The admin handler implements it. Nil in tests: nothing is written.
+	// sandbox network that is not this installation's. The same hook writes the memory held for autoscaled groups
+	// (SandboxSite.ReservedMemory). The admin handler implements it. Nil in tests: nothing is written.
 	SandboxSite func(ctx context.Context, in *Installation, site *SandboxSite) error
 	// The three calls a run makes about functions (sandbox_functions.go); the portal's function records are not this
 	// package's. providerID is the installation's sandbox provider.
@@ -120,10 +122,19 @@ type Runner struct {
 	// applied yet (the provider is disabled); the register stage then tries again at the next apply. Nil: no choice is
 	// applied. The admin handler implements it.
 	Attach func(ctx context.Context, installationID, serviceID, choice, actor string) (done bool, note string, err error)
+	// BlockVolumes says whether tenant clusters on the installation's Proxmox provider get block volumes (note), after it
+	// has made the CSI gateway's Proxmox token work when mint asks for it. An error is why they do not: an item in state
+	// warn, never a failed run. The admin handler implements it. Nil in tests: no item.
+	BlockVolumes func(ctx context.Context, serviceID string, mint bool) (note string, err error)
 	// SDNLock takes the site's SDN apply lock (the one a tenant network change takes) for the routed platform network;
 	// acquired=false when another change holds it. Nil in tests: no lock.
 	SDNLock func(ctx context.Context) (release func(), acquired bool, err error)
-	Log     *slog.Logger
+	// PlaceLock takes the lock under which every placement on a Proxmox provider reads what is free and records what it
+	// takes (project.Handler.PlaceLock); acquired=false when another placement keeps it. Capacity is the capacity check
+	// alone, with the provider as it is now: why the settings do not fit, or nothing. Nil in tests: no lock, no check.
+	PlaceLock func(ctx context.Context, serviceID string) (release func(), acquired bool, err error)
+	Capacity  func(ctx context.Context, in *Installation) (short []string, err error)
+	Log       *slog.Logger
 	// SkipRolloutGate turns off the check an upgrade run makes before it lets the cluster chart of the target BOM sync
 	// (rolloutGate; PROXCLOUD_PLATFORM_SKIP_ROLLOUT_GATE). The check reads ArgoCD's comparison and has not run on a
 	// lab: the switch is for a site where ArgoCD reports it otherwise than the check expects. On a run that replaces
@@ -442,7 +453,7 @@ var stageDefs = map[string]stageDef{
 	StageSeedIdentity:     {10 * time.Minute, (*acq).seedIdentity},
 	stageSeedK3s:          {20 * time.Minute, (*acq).seedK3s},
 	stageSeedPlatform:     {30 * time.Minute, (*acq).seedPlatform},
-	stageCluster:          {60 * time.Minute, (*acq).cluster},
+	stageCluster:          {clusterStall, (*acq).cluster},
 	stageWorkloadAccess:   {10 * time.Minute, (*acq).workloadAccess},
 	stageWorkloadPlatform: {waveStall, (*acq).workloadPlatform},
 	stageRegister:         {5 * time.Minute, (*acq).register},
@@ -552,6 +563,9 @@ func (x *acq) ended(ctx context.Context, err error) end {
 // status.targetBom, and a ready platform has none.
 func (x *acq) finish(ctx context.Context, state, code, msg string) end {
 	now := time.Now().UTC()
+	if state != RunSucceeded {
+		msg = strings.TrimSpace(msg + " " + x.autoscalerAfter(ctx, code))
+	}
 	err := x.record(ctx, func(run *Run, in *Installation, _ *Secrets) {
 		run.State, run.Code, run.Message, run.FinishedAt = state, code, msg, &now
 		if state == RunFailed && x.si < len(run.Stages) {

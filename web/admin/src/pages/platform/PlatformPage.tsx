@@ -23,7 +23,8 @@ import { hasPermission } from "@/lib/permissions"
 import { cn } from "@/lib/utils"
 import { CopyBlock, ErrorNote, LINK, errMsg, setupStatusQuery } from "@/pages/setup/common"
 import { CheckStep, IdentitiesStep, ReviewStep, SettingsStep } from "./InstallSteps"
-import { ATTACH_LABEL, DELETE_DATA, GATE_LABEL, PLATFORM_KEY, STAGE_TITLE, STORE_PRESERVED, codeAction, errCode, hasStoreResources, isConflict, isFunctionGate, isFunctionWarning, rolling, runActive, stageNumbers, storeReason, type BOM, type Installation, type Plan, type Run, type SandboxGate, type Stage } from "./model"
+import { ATTACH_LABEL, DELETE_DATA, GATE_LABEL, GROUPS, PLATFORM_KEY, STAGE_TITLE, STORE_PRESERVED, codeAction, errCode, hasStoreResources, isConflict, isFunctionGate, isFunctionWarning, rolling, runActive, sizeVaries, stageNumbers, storeReason, type BOM, type Installation, type Plan, type Run, type SandboxGate, type Stage } from "./model"
+import { BlockVolumeProviders, useBlockVolumes } from "@/pages/system/BlockVolumes"
 import { KubernetesVersion } from "./Tenants"
 
 const POLL_MS = 3000
@@ -93,9 +94,14 @@ function Disabled() {
         also turns on template updates, which managed services need to import their two images:
       </p>
       <CopyBlock text={INSTALL_SWITCH} label="install command" />
+      <p className="text-sm">
+        It asks for the <strong>gateway address</strong>: an address of that host which the platform's nodes reach. Tenant Kubernetes
+        clusters get their block volumes through it. The answer <code>none</code> leaves them off, and you can turn them on later.
+      </p>
       <p className="text-sm text-muted-foreground">
         On another kind of install, set <code>PROXCLOUD_PLATFORM_ENABLED=true</code> and{" "}
-        <code>PROXCLOUD_TEMPLATE_UPDATES_VM_ENABLED=true</code> for the API and restart it.
+        <code>PROXCLOUD_TEMPLATE_UPDATES_VM_ENABLED=true</code> for the API and restart it. For block volumes with Helm, also turn
+        on <code>api.csiGateway</code>.
       </p>
       <Link to="/docs/platform-admin/managed-services" className={LINK}>What managed services add and what they need</Link>
     </Section>
@@ -389,7 +395,7 @@ function SandboxProviderItem({ id, label, row, installation, canManage }: { id: 
       {gates.data ? (
         <span role="status">
           {failed.length
-            ? `${failed.length} of ${liveGates.length} gates do not hold. A new sandbox machine passes the VM firewall gate about 20 minutes after it joined, once a provider sync has fenced it.`
+            ? `${failed.length} of ${liveGates.length} gates do not hold. With healthy scheduled syncs, the VM firewall gate normally takes about 20–35 minutes from creation of the Kubernetes Node object. There is no hard deadline.`
             : <>Every gate holds. Set the provider live on <Link to={to} className="underline underline-offset-4">its page</Link>: choose a status other than Disabled and save.</>}
         </span>
       ) : null}
@@ -468,6 +474,7 @@ function Ready({ installation, blocked, live, loading, error, canManage, provide
   const days = expires ? Math.floor((new Date(expires).getTime() - Date.now()) / 86_400_000) : undefined
   const vmid = installation.status.seed?.vmid
   const choice = installation.spec.tenants?.attach ?? "none"
+  const blockVolumes = useBlockVolumes(p?.kubernetes).data
   return (
     <Section
       title={`Managed services “${installation.name}”`}
@@ -611,11 +618,19 @@ function Ready({ installation, blocked, live, loading, error, canManage, provide
           <li>Add price rules for clusters and databases: usage that matches no rule is billed as zero.</li>
         </ol>
       </div>
+      {blockVolumes && !blockVolumes.available ? (
+        <Alert>
+          <AlertTitle>Tenant Kubernetes clusters get no block volumes</AlertTitle>
+          <AlertDescription>
+            <p>{blockVolumes.message}</p>
+            <BlockVolumeProviders state={blockVolumes} />
+          </AlertDescription>
+        </Alert>
+      ) : null}
       <Alert>
         <AlertTitle>What this release does not do</AlertTitle>
         <AlertDescription>
           <ul className="list-disc pl-5">
-            <li>Tenant Kubernetes clusters get no block volumes on a one-host install.</li>
             <li>Tenant databases are not backed up.</li>
             <li>One shared cluster only: separate clusters for Kubernetes and databases come later.</li>
           </ul>
@@ -821,6 +836,8 @@ export default function PlatformPage() {
     queryFn: () => apiFetch<Installation>(`${base(stored!.id)}?live=1`),
     enabled: phase === "ready",
     retry: false,
+    // An autoscaled group changes its size on its own, and the settings start from it when autoscaling is switched off.
+    refetchInterval: stored && [...GROUPS, "sandbox", "sandbox-system"].some((g) => sizeVaries(g, stored)) ? 60_000 : false,
   })
   // A query that is off still holds its last answer: the live state counts only while the installation is ready.
   const liveState = phase === "ready" ? live.data?.live : undefined
@@ -852,8 +869,10 @@ export default function PlatformPage() {
   if (list.error) return <>{header}<ErrorNote title="Managed services could not be read" error={list.error} /></>
 
   const ready = phase === "ready"
-  // The last run is shown until it succeeded: after that the Ready or the Removed card says what there is to say.
-  const showRun = !!stored && !!run.data && !((ready || phase === "removed") && run.data.state === "succeeded")
+  // The last run is shown until it succeeded: after that the Ready card says what there is to say. A finished removal
+  // keeps its run card: its stages and items are what the removed card points to (a token left in place, one not
+  // checked).
+  const showRun = !!stored && !!run.data && !(ready && run.data.state === "succeeded")
   return (
     <>
       {header}
@@ -866,9 +885,8 @@ export default function PlatformPage() {
         {ready && stored ? <Ready installation={stored} blocked={blocked} live={liveState} loading={live.isLoading} error={live.error} canManage={canManage} providers={services.data?.data ?? []} /> : null}
         {phase === "removed" && stored ? (
           <Section title={`Managed services “${stored.name}” were removed`} state="removed">
-            <p className="text-sm">The two tokens are yours to end. Run this as root on one Proxmox node:</p>
-            <CopyBlock text={"pveum user token remove capmox@pve capi\npveum user token remove csi@pve csi"} label="token removal commands" />
-            <p className="text-sm text-muted-foreground">To install again, go through the steps below. Both token secrets must be pasted again.</p>
+            <p className="text-sm">The two platform tokens this installation made were deleted from Proxmox, with the ACL rows the portal token may modify (the remaining rows of those tokens stay as harmless lines in Proxmox's user.cfg until its next write, which the next install's root command makes). A token that was not this installation's, or one the portal token could not check, was left in place and is named under the removal's stages below, with the command that removes it.</p>
+            <p className="text-sm text-muted-foreground">To install again, go through the steps below: the root command of step 2 makes the two tokens anew and prints the PC-ENROLL line; no token has to be removed by hand.</p>
           </Section>
         ) : null}
         {showRun ? (
@@ -878,7 +896,7 @@ export default function PlatformPage() {
         {!active ? (
           <>
             {!ready ? <Prerequisites serviceId={serviceId} providerName={provider?.name} /> : null}
-            <SettingsStep key={`${stored?.id}:${stored?.rev}`} installation={stored} serviceId={serviceId} canManage={canManage} locked={held}
+            <SettingsStep key={`${stored?.id}:${stored?.rev}`} installation={stored} live={liveState} serviceId={serviceId} canManage={canManage} locked={held}
               conflict={conflict} onConflict={setConflict} onDirty={setDirty} />
             {stored ? (
               <>

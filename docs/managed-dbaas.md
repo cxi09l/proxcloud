@@ -28,6 +28,7 @@ it on the way:
 | SNAT on, EVPN zone (the default zone kind) | the address of the zone's exit node, whatever node the VM runs on (not measured; it follows from where EVPN does its SNAT) | only exit node addresses. The tenant subnet never matches |
 | SNAT off, or a VLAN zone, and the site routes the tenant subnet to the pool without NAT | the VM's address | the tenant's subnet, or single addresses of it |
 | a site router that itself NATs tenants | that router's address | only that address, shared by every tenant behind it |
+| any kind, SNAT on or off, and the node translates tenant traffic on the [platform bridge](managed-services.md#the-path-from-tenants-to-the-platform) (a node leg, or the one SNAT rule) | the platform-bridge address of the node that the traffic passes (not measured with SNAT off) | only these addresses (a `/32` each), for example `192.0.2.2/32`, shared by every tenant. The tenant subnet never matches. Ask the operator for each address your traffic can use |
 
 With SNAT, allowing a node's address is not isolation: **every tenant behind the same NAT address
 arrives with it and passes the filter**. In a `simple` zone that is every tenant whose VM runs on
@@ -49,7 +50,8 @@ What a site must do, one of:
   provider's isolation rules still keep tenants away from each other and from the rest of the
   services network. In a VLAN zone the site's router does the routing, so it must keep tenants
   apart and away from the rest of the services network itself; ProxCloud's firewall rules do not
-  see that traffic (not run on a lab).
+  see that traffic (not run on a lab). It cannot be combined with a node that
+  translates on the platform bridge: all tenant traffic then has that address, also from subnets with SNAT off.
 - **Accept it.** Keep SNAT, give tenants the node addresses to allow, and treat `allowedCidrs` as
   a filter against the outside only: a database is then reachable, at the network level, by every
   tenant of the installation, and its password and TLS are the boundary.
@@ -199,7 +201,8 @@ sequenceDiagram
 
 - **Create** — client `POST /project/{id}/cloud` `{type: DATABASE_CLUSTER, data: {name,
   engine, version, replicas, cpu, memoryGiB, storageGiB, storageClass?, allowedCidrs, beta?,
-  readEndpoint?, dashboards?, sso?, restoreFrom?}}`. Nothing is placed on a tenant network, so
+  readEndpoint?, dashboards?, sso?, restoreFrom?}}`. A version out of support (PostgreSQL 14) answers `400` with
+  `errors.details.reason` = `version_retired`, unless `restoreFrom` is set. Nothing is placed on a tenant network, so
   there is no network id to send. `cpu`, `memoryGiB` and `storageGiB` are whole numbers from 1 up
   to the provider's limit (by default 32, 128 and 2048); outside that the answer is `400`, for
   example `database: cpu must be a whole number from 1 to 32`. `restoreFrom` recovers another database of the project into
@@ -271,19 +274,22 @@ on the database service of `GET /api/v1/project/{id}/service`: `databaseBackupCo
 that is `false`, `SET_BACKUP` and `CREATE_BACKUP` answer `400 this location has no backup object
 store configured`, and `LIST_BACKUPS` answers an empty list: a database there has no backups.
 
-Operator-configured stores do not advertise a managed policy. For the platform-managed
-PostgreSQL store, the console expects `databaseBackupPolicy` on the service and `backup.policy`
-on the database to agree. An `unavailable` policy makes the settings read-only and excludes
-that database from the restore picker. The policy of the location with `backup.enabled: false` means
-that backups are available and not turned on for that database (below). These fields describe
-configuration, not a completed backup. The platform-managed store takes PostgreSQL only: a provider
-that offers other engines too stays usable, their databases get no backup block, `SET_BACKUP` and
-`CREATE_BACKUP` on them answer `400` and `LIST_BACKUPS` an empty list. A platform run's Databases provider opts in (`config.database.backup.platformManaged` with
-`config.platformInstallationId`, endpoint the internal store's in-cluster Service in the BOM's store namespace,
-bucket `cnpg-backups` as the **base name** each project's own bucket is derived from,
-`config.database.backup.storeNamespace`, and the internal store's admin credential in the row secret); setting the
-field in an operator provider's JSON cannot enable it. An operator-configured store keeps its own bucket and prefix
-exactly as configured.
+Operator-configured stores do not advertise a managed policy. On the platform-managed store every
+backup-capable engine the provider offers (postgresql, ferretdb, mariadb, mysql) gets the policy, the
+project's bucket and its credentials; [what mysql and mariadb still lack](#what-mysql-and-mariadb-still-lack)
+lists what does not work for them yet. For this store, the console expects `databaseBackupPolicy` on the
+service and `backup.policy` on the database to agree on `platform-db-v1`. PostgreSQL databases created before
+that value carry `platform-postgresql-v1` on their Application; it means the same policy and nothing has to be
+migrated. An `unavailable` policy makes the settings read-only and excludes that database from the restore
+picker. The policy of the location with `backup.enabled: false` means that backups are available and not turned
+on for that database (below). These fields describe configuration, not a completed backup. The engine catalog
+never disables the provider: a database of an engine without backups gets no backup block and no policy, and a
+provider that offers no backup-capable engine reports `unavailable`. A platform run's Databases provider opts
+in (`config.database.backup.platformManaged` with `config.platformInstallationId`, endpoint the internal
+store's in-cluster Service in the BOM's store namespace, bucket `cnpg-backups` as the **base name** each
+project's own bucket is derived from, `config.database.backup.storeNamespace`, and the internal store's admin
+credential in the row secret); setting the field in an operator provider's JSON cannot enable it. An
+operator-configured store keeps its own bucket and prefix exactly as configured.
 
 **Per-project isolation on the platform-managed store.** Every project gets its own bucket on the internal store,
 `<bucket>-<projectId>` (`client.BackupProjectBucket`; with the default base that is `cnpg-backups-<projectId>`, 37
@@ -292,14 +298,17 @@ characters), created and versioned by the portal together with the project's lim
 re-asserted on use by the portal (`dbaascred.Repo.Ensure`): the stored key pair is set on the user again whenever a
 database needs a backup, so a store that lost the user (object storage off then on, or Remove then apply) matches
 the record, and a new secret is minted only when nothing is stored. The user cannot create or delete buckets; its
-canned policy allows what barman-cloud needs on the project's own bucket only — `s3:ListBucket` (with no
+canned policy allows what the engines' backup tools need (barman-cloud, mariadb-operator, xbcloud and the Percona
+operator) on the project's own bucket only — `s3:ListBucket` (with no
 `prefix` condition: RustFS 1.0.7 authorizes `HeadBucket`, which barman calls first and which carries no prefix, as
 `s3:ListBucket`), `s3:GetBucketLocation`, `s3:ListBucketMultipartUploads`, `s3:ListBucketVersions` on
 `arn:aws:s3:::<bucket>-<projectId>`, and the object actions (`GetObject`, `PutObject`, `DeleteObject`,
 `AbortMultipartUpload`, `ListMultipartUploadParts` and the versioned forms) on `arn:aws:s3:::<bucket>-<projectId>/*`
 — and explicitly denies bucket create/delete and bucket-configuration writes (policy, versioning, Object Lock, ACL,
 lifecycle, CORS, encryption, tagging, logging, notification, public-access-block, replication) on every bucket. The
-database's backups land under `<databaseId>/` in that bucket (no project prefix). The secret key is sealed at rest
+database's backups land under `<databaseId>/` (postgresql, ferretdb) or `proxcloud/<databaseId>/` (mariadb, mysql) in
+that bucket (no project prefix); `proxcloud/<databaseId>-binlog/` is set aside for a mariadb binlog archive.
+The secret key is sealed at rest
 in the portal database (`dbaasBackupCredential`, keyed by project and provider) and written only into that
 project's own per-database backup Secrets. There is no shared backup user, and the internal store's root key never
 reaches a project namespace or an API answer. Project teardown, once the project's databases are gone, removes
@@ -310,39 +319,57 @@ backups never write to it. An installer-registered backup store is an operator-c
 `platformManaged`) and keeps its own `cnpg-backups` bucket and `backups` prefix as before.
 
 At create, every backup-capable engine (postgresql, mysql, mariadb, ferretdb) is wired to the
-store with a weekly schedule (`0 2 * * 0`) and 30 days of retention (7 on the platform-managed store,
-which takes postgresql only), because a WAL/binlog archive
+store with a weekly schedule (`0 2 * * 0`) and 30 days of retention (7 on the platform-managed
+store, which accepts 1 to 30), because a WAL/binlog archive
 without a base backup underneath it restores nothing. ProxCloud writes a per-database Secret
 `<id>-backup-s3` on the DB cluster (the values never carry credentials). `SET_BACKUP
 {enabled?, schedule, retentionDays}` changes the schedule (a 5-field cron, `""` = on demand
 only; the store stays wired so continuous archiving and point-in-time recovery keep working),
-`CREATE_BACKUP` takes one now and `LIST_BACKUPS` reads the engine's backup objects live.
+`CREATE_BACKUP` takes one now and `LIST_BACKUPS` reads the engine's backup objects live, newest first: `name`, `phase`,
+`createdAt`, `startedAt`, `finishedAt` and `error`, the operator's own text on why a run failed (empty when it did
+not fail). For mariadb it is always empty: its operator keeps no object per run. The console shows it under the run.
 
-**A PostgreSQL database made before its platform had object storage** is not wired by enabling the
-store: its owner turns backups on, in the console (the database's Backups tab, **Turn on backups**) or
+**A database made before its platform had object storage** (postgresql, ferretdb, mariadb, mysql) is not wired
+by enabling the store, and neither is a ferretdb, mariadb or mysql database made by `v0.16`, whose store took
+PostgreSQL only: its owner turns backups on, in the console (the database's Backups tab, **Turn on backups**) or
 with `SET_BACKUP {"enabled": true, "schedule": "0 2 * * 0", "retentionDays": 7}`. Until then
 `CREATE_BACKUP`, and a `SET_BACKUP` without `enabled: true`, answer `409 backups are not turned on for
 this database; …` and change nothing.
 
-- **It restarts the database.** The barman-cloud sidecar joins every instance pod, so CloudNativePG
-  replaces the pods: a database of one instance is down while it restarts. With replicas, the replicas
+- **It restarts a postgresql or ferretdb database.** The barman-cloud sidecar joins every instance pod, so
+  CloudNativePG replaces the pods: a database of one instance is down while it restarts, usually for about half a
+  minute ([Planned restarts](#planned-restarts)). With replicas, the replicas
   restart first and then the primary in place, without a switchover: the database accepts no writes until
-  the primary is back. Open connections are dropped. The console says so before the click.
-- **Recovery reaches back to the first completed backup**, not further. With a schedule the first
-  backup is requested at once, and it can fail because the instances do not have the sidecar yet. A failed
-  run is not repeated before the next scheduled time, up to a week later. After the restart, check
-  `LIST_BACKUPS` for a completed run and take one with `CREATE_BACKUP` if there is none. Without a
+  the primary is back. Open connections are closed after 5 seconds with chart 0.6.1, which the next point brings, and after 180
+  where the provider still has an older one. The console says which before the click. For mysql the
+  Percona operator adds its backup sidecar to the pods; for mariadb the chart adds the backup objects and leaves
+  the `MariaDB` object as it is. Neither was tried on a cluster, so the console says that the database can restart.
+- **A postgresql or ferretdb database takes the provider's chart in the same change**, if that is newer than its own:
+  it restarts anyway, and only chart 0.6.1 and later have the short restart and the right first backup. mysql and
+  mariadb keep their chart, because a newer one can restart them. An operator-configured store changes no chart:
+  `bump-chart` first.
+- **Recovery reaches back to the first completed backup**, not further. With a schedule, the first backup of a
+  postgresql or ferretdb database starts by itself once the database is healthy again, and the history is empty until
+  then (chart 0.6.1; the backup objects are in ArgoCD sync wave 1). On an older chart, and for mysql and mariadb, it can start
+  before the restart and fail, and a failed run is not repeated before the next scheduled time, up to a week later:
+  check `LIST_BACKUPS` for a completed run and take one with `CREATE_BACKUP` if there is none. Without a
   schedule, always take the first one with `CREATE_BACKUP`.
 - The portal applies the project namespace again (its egress fence then admits the store), writes the
   project's own credentials into `<id>-backup-s3`, then changes the Application in one patch. If a step
   fails the database is as it was; send the same request again.
 - A database that already has a backup block or another policy marker keeps its store: it is never moved.
+- [What mysql and mariadb still lack](#what-mysql-and-mariadb-still-lack) holds for a database turned on later too.
 
 | Engine | Mechanism |
 |---|---|
 | postgresql, ferretdb | CloudNativePG through the **barman-cloud plugin**: an `ObjectStore` CR per database, `isWALArchiver` on the Cluster, `ScheduledBackup` (6-field cron, converted by the chart) and `Backup` CRs. Needs CNPG plus `plugin-barman-cloud` (and cert-manager) on the DB cluster |
-| mariadb | `PhysicalBackup` (`onDemand` stamp) + `PointInTimeRecovery` binlog archive when `instances > 1` |
+| mariadb | `PhysicalBackup` (`onDemand` stamp). With `instances > 1` the chart also renders a `PointInTimeRecovery`, but no binlogs are archived yet (below) |
 | mysql | Percona `backup.storages` (xbcloud) with a weekly full and daily incrementals, plus `PerconaServerMySQLBackup` for on-demand |
+
+Retention is a recovery window only for postgresql and ferretdb: barman keeps the older base backup the window still
+needs. mariadb-operator deletes a backup once it is older than the retention, and the Percona operator keeps a number
+of full backups. With the weekly schedule and 7 days, both hold little more than the newest full backup right after it
+is taken. Choose a daily schedule or a longer retention for a mariadb or mysql database that must reach further back.
 
 **Restore always produces a NEW database** (the physical backups only lay down on a fresh data
 directory, the source keeps running):
@@ -355,19 +382,39 @@ POST /api/v1/project/{projectId}/cloud
   "restoreFrom": {"sourceDatabaseId": "pc-d-1a2b3c4d", "targetTime": "2026-11-01T09:30:00Z"}}}
 ```
 
-`sourceDatabaseId` must be a database of the same project and engine with backups enabled;
-`targetTime` (RFC3339) is optional (omitted = replay the archive to its end). mysql needs
-`backupName` (the `PerconaServerMySQLBackup` to restore, from `LIST_BACKUPS`) instead of a
-search. Use the same major version as the source. mariadb replays binlogs to `targetTime` only
-when the source ran replication, otherwise it lands on the nearest physical backup.
+`sourceDatabaseId` must be a database of the same project, engine and version with backups enabled;
+`targetTime` (RFC3339) is optional. What an engine makes of it, and what else it asks for:
 
-For PostgreSQL, select the source database's **service and region** and the same PostgreSQL major.
+| Engine | Restore |
+|---|---|
+| postgresql | The same major version, also one that is out of support, on the Debian release of the source. Recovers to `targetTime`; omitted, replays the archive to its end |
+| ferretdb | The same version, because it names a matched pair of frontend and DocumentDB images. Recovers to `targetTime`; omitted, replays the archive to its end |
+| mariadb | The same version. Restores the last physical backup taken at or before `targetTime`; omitted, the newest one. Changes made after that backup are not replayed, also for a replicated database |
+| mysql | The same version and `backupName`: a `PerconaServerMySQLBackup` of the source that succeeded, from `LIST_BACKUPS` (scheduled runs are named `cron-<databaseId>-…`). `targetTime` answers `400`: the chart runs no binlog server, and the operator would leave the new database empty |
+
+Select the source database's **service and region**, whatever the engine.
 The source ID must identify one database in the project. A duplicate ID across locations is ambiguous.
 Before creating anything, the portal also reads the source Application on that service. Its chart values must
 be synced and point to the configured backup store; the database itself can be degraded. A conflict (`409`)
 means the source could not be confirmed. Refresh the database and check its backup settings. If the cluster
 cannot be read (`503`), wait until it is available. Neither check verifies that a base backup and enough WAL
 exist to reach the requested time. PostgreSQL recovery uses the archive and optional time, not a named backup.
+
+### What mysql and mariadb still lack
+
+The policy, the project's bucket, the limited user and its S3 permissions are in place for both. These gaps were found
+in the operators' sources and the chart, not on a cluster. Close the first two before mysql is offered, and the third
+before mariadb is offered with a recovery to an exact time:
+
+- **mysql backups:** the Percona backup Job calls the database pod on port 6450. Its pod carries the backup's name in
+  `app.kubernetes.io/instance`, not the database id, so the namespace's default deny and the chart's NetworkPolicy
+  block the call, on any store.
+- **mysql restores on the platform-managed store:** the Percona operator lists the backup in the store from its own
+  namespace before every restore. The store's ingress fence admits the database namespaces, the gateway, the admin
+  sources and the host, not the operator's namespace.
+- **mariadb binlogs:** mariadb-operator archives them only from a database with `spec.pointInTimeRecoveryRef`, which the
+  chart does not set, so ProxCloud never asks for a replay. A replay also makes the operator read the archive's index
+  from its own namespace, which the same fence blocks.
 
 ## Pricing (DigitalOcean parity)
 
@@ -426,7 +473,49 @@ declared-size totals (the tick raises the declared values), plus a flat surcharg
 cluster: the VPA recommender, and Prometheus metrics config on the provider for the disk leg —
 see `deploy/dbaas-cluster/README.md`.
 
+## Planned restarts
+
+**A planned restart of a postgresql or ferretdb database closes open connections after 5 seconds.** That holds for a
+restart asked for, turning backups on, a new size, a setting that needs a restart, and a move of the operator. The
+database chart sets it from 0.6.1 on (`smartShutdownTimeout: 5`); it is no setting. PostgreSQL first shuts down in
+*smart* mode, which refuses new connections and waits for the open ones, and a pooled connection never ends by itself.
+After the 5 seconds it shuts down in *fast* mode: open transactions roll back, and nothing that was committed is lost. *Immediate*
+mode is not used here.
+
+How long a database of one instance takes no connection, measured with clients connected (PostgreSQL 18, a one-node test
+cluster with the images on the node; a real volume adds the time it needs to detach and attach):
+
+| What | 5 seconds | CloudNativePG's default, 180 seconds |
+|---|---|---|
+| Backups turned on | 20 to 31 s; 48 s the first time on a node, which pulls the sidecar's image | 209 s |
+| The operator moves to a new version | 21 s | 200 s |
+| Restart from the console | 24 s | not measured |
+
+**An application must reconnect**, and should try again for a minute.
+
+**A database on an older chart has the 180 seconds** until one of these gives it the 5. The first two do not restart it,
+and the third restarts it once with the 5 seconds already in place:
+
+- the upgrade of a managed-services platform to this release, which sets the field on every postgresql and ferretdb
+  database before its first wave ([A database operator move](managed-services.md#a-database-operator-move)); the
+  installer's stage 50 does the same;
+- `bump-chart` onto 0.6.1 or later ([below](#chart-pin--platform-update));
+- turning backups on, on the platform's store, when the provider's chart is 0.6.1 or later.
+
+The database's row carries the live value as `database.shutdown_wait_seconds` (postgresql and ferretdb; absent while it
+cannot be read), and the console's dialogs state it. They say 180 when it is absent.
+
+By hand, for one database: `kubectl -n pc-db-<project> patch clusters.postgresql.cnpg.io <id> --type merge -p
+'{"spec":{"smartShutdownTimeout":5}}'` (`<id>-pg` for ferretdb). ArgoCD leaves it, because the older chart does not name
+the field.
+
+The other engines do not wait for open connections. With an idle session and a running query, a plain container of the
+image stopped in 0.3 s (mariadb), 3.8 s (mysql) and 0.3 s (valkey).
+
 ## Chart pin / platform update
+
+From chart 0.6.0 a new PostgreSQL database runs an image on Debian 13. An existing one keeps its image when it takes the
+chart; [managed-postgresql-version-baseline.md](managed-postgresql-version-baseline.md) says why, and how to move it.
 
 Databases keep their chart pin when the provider's `chartVersion` moves. Operator override:
 `GET /api/v1/admin/service/{id}/db-clusters` lists pins; `POST .../db-clusters/bump-chart`
@@ -444,6 +533,13 @@ existing database takes the change with `bump-chart`, once the provider pins
 0.5.2 or later; until then it keeps its budget. On CloudNativePG 1.30.1 the bump of a database of
 one instance from 0.5.1 to 0.5.2 removed its budget without restarting it (one production site,
 2026-11-20: the same pod and postmaster start, no failed connection).
+
+From chart 0.6.1 a planned restart of a postgresql or ferretdb database is short
+([Planned restarts](#planned-restarts)) and its first backup waits until the database is healthy. The bump itself
+restarted no PostgreSQL database (test cluster, from 0.5.3). Such a sync waits for the database, and ArgoCD reads no
+newer values while a sync waits: so when a database is changed, the portal ends the sync that still runs, and a size
+that fits reaches a database that is down because its size did not. A delete ends that sync too: ArgoCD deletes nothing
+while a sync runs.
 
 An upgrade of a managed-services platform that replaces the platform cluster's machines checks
 this before it starts: its plan lists every PodDisruptionBudget on the platform cluster that
@@ -488,6 +584,13 @@ Application CR is readable by anyone with argocd read).
   `barmancloud.cnpg.io` `ObjectStore` CRD is missing: install `plugin-barman-cloud`.
 - **Application Degraded on first create (ferretdb)** — frontend crash-loops until the CNPG
   backend accepts connections; the startup probe absorbs the normal window.
+- **A backup was asked for and the history does not show it (postgresql, ferretdb, chart 0.6.1 or later)** — backups
+  are applied once the database is healthy. Look at the database's own status first; the backup follows by itself.
+- **A restart took over three minutes** — the database still has the 180 seconds: `kubectl -n pc-db-<project> get
+  clusters.postgresql.cnpg.io <id> -o jsonpath='{.spec.smartShutdownTimeout}'` ([Planned restarts](#planned-restarts)).
+- **A deleted database's Application stays with a `deletionTimestamp`** — ArgoCD deletes nothing while a sync runs
+  (`status.operationState.phase` is `Running`), and a sync that waits for an unhealthy database does not end by itself. The
+  portal ends it at the delete, and every sweep tries again, from 30 minutes after the database was created.
 - **`not managed by proxcloud — refusing`** — the object lacks the
   `app.kubernetes.io/managed-by: proxcloud` label; pre-existing/hand-made objects are invisible
   and untouchable by design.

@@ -44,7 +44,7 @@ ISSUE_BRANCHES = "(github.ref == 'refs/heads/main' || startsWith(github.ref, 're
 
 GATES = {
     "test.yml": ("test-gate", {"nightly-issue", "forward-notice"}),
-    "docker.yml": ("docker-gate", {"release-issues"}),
+    "docker.yml": ("docker-gate", {"release-issues", "publish-update"}),
     "security-scan.yml": ("security-gate", {"full-scan-issue", "render-comment", "comment", "scan-release-line"}),
 }
 
@@ -184,7 +184,7 @@ class MergeQueueTests(unittest.TestCase):
         for name in GATES:
             for job_name, job in workflow(name)["jobs"].items():
                 if "write" in str(job.get("permissions", {})):
-                    self.assertIn(job_name, {"nightly-issue", "build", "release", "release-issues",
+                    self.assertIn(job_name, {"nightly-issue", "build", "release", "release-issues", "publish-update",
                                              "full-scan-issue", "comment", "scan-release-line"},
                                   f"{name}: {job_name} writes; show here that a merge queue run cannot reach it")
 
@@ -225,6 +225,21 @@ class ReleaseIssuesTests(unittest.TestCase):
         self.assertIn(".venv/bin/python ../.github/scripts/tests/test_release_issue_comments.py", installer["run"])
 
 
+class PublishUpdateTests(unittest.TestCase):
+    def test_a_stable_release_tells_the_update_service_after_the_gate_and_blocks_nothing(self):
+        jobs = workflow("docker.yml")["jobs"]
+        job = jobs["publish-update"]
+        self.assertEqual(job["if"], "${{ !cancelled() && needs.release.result == 'success' && !contains(github.ref_name, '-') }}")
+        self.assertEqual(set(needs_of(job)), {"release", "docker-gate"})
+        for name, other in jobs.items():
+            self.assertNotIn("publish-update", needs_of(other), name)
+        self.assertEqual(job["permissions"], {"actions": "write"})
+        step, = job["steps"]
+        self.assertNotIn("${{", step["run"])
+        self.assertIn("gh workflow run publish-update.yml ", step["run"])
+        self.assertIn(" --ref main ", step["run"])  # the service takes a version from this file on main only
+
+
 class ReleaseLineTests(unittest.TestCase):
     def test_every_workflow_that_checks_pull_requests_into_main_checks_them_into_a_release_line(self):
         # A workflow whose pull_request filter names main only reports nothing on a pull request into release/vX.Y:
@@ -236,7 +251,7 @@ class ReleaseLineTests(unittest.TestCase):
             if branches and path.name != "release-base.yml":  # it judges pull requests into a line only (below)
                 self.assertEqual(branches, ["main", "release/**"], path.name)
                 checked.append(path.name)
-        self.assertEqual(len(checked), 12, checked)
+        self.assertEqual(len(checked), 14, checked)
         self.assertLessEqual(set(GATES) | {"bom-verify.yml", "helm.yml"}, set(checked))
 
     def test_a_merge_into_a_release_line_is_tested_built_and_scanned_and_writes_no_cache(self):
@@ -477,6 +492,10 @@ elif args[0] == "pull":
     with tarfile.open(published(args[1])) as tgz:
         tgz.extractall(args[args.index("--untardir") + 1])
 elif args[0] == "push":
+    failures = os.path.join(registry, "failures")
+    if os.path.exists(failures) and (left := open(failures).read().splitlines()):
+        open(failures, "w").write("\\n".join(left[1:]))
+        sys.exit(left[0])
     open(os.path.join(registry, "pushed"), "a").write(" ".join(args[1:]) + "\\n")
 else:
     sys.exit("unexpected helm " + " ".join(args))
@@ -512,15 +531,17 @@ class ChartPublishTests(unittest.TestCase):
             tgz.add(chart, arcname=name)
         return path
 
-    def publish(self, published_template, answer=""):
+    def publish(self, published_template, answer="", failures=()):
         with tempfile.TemporaryDirectory() as tmp:
             registry = Path(tmp, "registry")
             registry.mkdir()
+            Path(registry, "failures").write_text("\n".join(failures), encoding="utf-8")
             if published_template is not None:
                 self.package(registry, "demo", published_template)
             built = self.package(Path(tmp, "built"), "demo", "kind: A\n")
             result = run_with_fakes((ROOT / ".github/scripts/publish_chart.sh").read_text(encoding="utf-8"),
-                                    {"helm": FAKE_HELM}, {"FAKE_REGISTRY": str(registry), "FAKE_ANSWER": answer},
+                                    {"helm": FAKE_HELM, "sleep": "import sys; print('slept', sys.argv[1])\n"},
+                                    {"FAKE_REGISTRY": str(registry), "FAKE_ANSWER": answer},
                                     "oci://ghcr.io/o/charts", str(built))
             pushed = Path(registry, "pushed")
             return result, (pushed.read_text().split() if pushed.exists() else [])
@@ -533,6 +554,20 @@ class ChartPublishTests(unittest.TestCase):
         result, pushed = self.publish(None, "Error: ... response status code 403: denied: requested access to the "
                                             "resource is denied")
         self.assertEqual((result.returncode, pushed[1:]), (0, ["oci://ghcr.io/o/charts"]), result.stderr)
+
+    def test_a_push_ghcr_does_not_tag_yet_is_tried_again(self):
+        lag = 'Error: failed to perform "Tag" on destination: sha256:' + "0a" * 32 + ": not found"
+        result, pushed = self.publish(None, failures=[lag, lag])
+        self.assertEqual((result.returncode, pushed[1:]), (0, ["oci://ghcr.io/o/charts"]), result.stderr)
+        self.assertEqual(re.findall(r"slept (\d+)", result.stdout), ["10", "20"])
+        result, pushed = self.publish(None, failures=[lag] * 5)  # and not for ever
+        self.assertEqual((result.returncode, pushed), (1, []))
+        self.assertEqual(re.findall(r"slept (\d+)", result.stdout), ["10", "20", "40", "80"])
+        for other in ("Error: ... response status code 403: denied", lag.replace("Tag", "Push")):
+            with self.subTest(failure=other):
+                result, pushed = self.publish(None, failures=[other])
+                self.assertEqual((result.returncode, pushed), (1, []))
+                self.assertNotIn("slept", result.stdout)
 
     def test_a_read_that_cannot_tell_pushes_nothing(self):
         # A push over a published version replaces it; so does a push after a read that failed for another reason.
@@ -589,6 +624,22 @@ class SecuritySummaryArtifactTests(unittest.TestCase):
         ])
         self.assertEqual(sorted(out["ids"].split(",")), ["5", "7"])
         self.assertEqual(out["count"], "2")
+
+
+class AutoscalerImageTests(unittest.TestCase):
+    """A Kubernetes minor the product has node images for, or whose release the BOM names, has a pinned autoscaler image
+    in the cluster chart. The chart itself renders a guess for a missing one, because a failed render would stop ArgoCD
+    in the middle of a customer's upgrade: this is the place that says no."""
+
+    def test_every_offered_minor_has_an_autoscaler_image(self):
+        images = yaml.safe_load((ROOT / "deploy/charts/proxmox-kamaji-cluster/values.yaml").read_text())["autoscaler"]["images"]
+        offered = re.search(r"^K8S_VERSIONS = \((.+)\)$", (ROOT / "images/vm_publish_stage.py").read_text(), flags=re.M).group(1)
+        versions = re.findall(r'"([0-9.]+)"', offered)
+        versions.append(yaml.safe_load((ROOT / "deploy/platform/platform-bom.yaml").read_text())["kubernetes"]["version"])
+        self.assertGreater(len(versions), 1)
+        missing = {v.rsplit(".", 1)[0] for v in versions} - {k for k, ref in images.items() if "@sha256:" in ref}
+        self.assertEqual(missing, set(), "autoscaler.images of the cluster chart has no image for these minors: add it with "
+                                         "its node image in test/autoscaler and its job in autoscaler.yml")
 
 
 if __name__ == "__main__":

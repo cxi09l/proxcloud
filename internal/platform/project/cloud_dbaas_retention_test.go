@@ -304,19 +304,3 @@ func TestPlatformBackupTurnOnActions(t *testing.T) {
 		t.Fatalf("a manual backup after turning backups on: status=%d", w.Code)
 	}
 }
-
-// Another engine of a provider with the platform's store is told that the store does not take it.
-func TestPlatformBackupActionsOtherEngine(t *testing.T) {
-	a, call := retentionAction()
-	values := readInvariantValues(a.app)
-	values["engine"] = dbaas.EngineMariaDB
-	delete(values, "backup")
-	for _, action := range []string{"SET_BACKUP", "CREATE_BACKUP"} {
-		if w := call(action, map[string]any{"schedule": "", "enabled": true}); w.Code != 400 || !strings.Contains(w.Body.String(), "does not take mariadb databases") || a.attempts+a.secretWrites != 0 {
-			t.Fatalf("%s: status=%d %s", action, w.Code, w.Body)
-		}
-	}
-	if w := call("LIST_BACKUPS", nil); w.Code != 200 {
-		t.Fatalf("LIST_BACKUPS: status=%d", w.Code)
-	}
-}

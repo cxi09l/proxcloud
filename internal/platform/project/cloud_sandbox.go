@@ -216,7 +216,7 @@ func sandboxHTTPError(err error) (status int, msg string, ok bool) {
 		return http.StatusServiceUnavailable, "sandbox operation did not finish before its deadline", true
 	case errors.Is(err, sandbox.ErrQuotaExceeded):
 		return http.StatusTooManyRequests, err.Error(), true
-	case errors.Is(err, sandbox.ErrNoGPUCapacity):
+	case errors.Is(err, sandbox.ErrNoGPUCapacity), errors.Is(err, sandbox.ErrNoCapacity):
 		return http.StatusConflict, err.Error(), true
 	case errors.Is(err, sandbox.ErrNotFound):
 		return http.StatusNotFound, "sandbox not found", true
@@ -322,6 +322,22 @@ func (h *Handler) pauseRefusal(cfg sandbox.Config, spec *sandbox.Spec) error {
 	return nil
 }
 
+// sandboxMaxMachines is how many machines the autoscaler may keep for es's sandboxes, off the Proxmox provider that
+// holds them (config.sandbox.maxMachines); 0 when they do not autoscale, and when that provider cannot be read: a create
+// with no room is then refused at once, as without an autoscaler.
+func (h *Handler) sandboxMaxMachines(ctx context.Context, es *externalservice.ExternalService) int {
+	id := es.SandboxProxmoxServiceID()
+	if id == "" || h.esSvc == nil {
+		return 0
+	}
+	pes, err := h.esSvc.Get(ctx, id)
+	if err != nil || pes == nil {
+		return 0
+	}
+	cfg, _ := pes.PVESandboxConfig()
+	return cfg.MaxMachines
+}
+
 // createSandboxResource creates the sandbox on the cluster and its cache row (shared by the
 // native API, which the console and the MCP create_sandbox tool use, and the E2B-compatible one).
 // spec must already be validated; the pause checks run here so neither create can skip them.
@@ -333,6 +349,12 @@ func (h *Handler) createSandboxResource(ctx context.Context, proj *Project, es *
 	caller := spec
 	frozen := sandbox.CloneCreateSpec(*spec)
 	spec = &frozen
+	// The advisory capacity check runs before any runtime pin is committed: a request that cannot
+	// fit refuses with 409 and leaves no owner, pin or hold behind. One that waits for a machine the autoscaler adds
+	// passes, and its pin stays in state unknown when the wait ends with 503. The scheduler stays the authority.
+	if err := ss.CheckCapacity(ctx, spec, h.sandboxMaxMachines(ctx, es)); err != nil {
+		return nil, err
+	}
 	owner, pinStore, err := h.prepareRuntimeCreate(ctx, proj, es, ss, spec)
 	caller.ID = spec.ID
 	if err != nil {

@@ -7,11 +7,15 @@ package platformlife
 // comes with the live read.
 
 import (
+	"context"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/mutex-solutions/proxcloud/internal/cloud/kamaji"
 )
@@ -141,8 +145,9 @@ func refOf(b Embedded) BOMRef { return BOMRef{Release: b.Release, SHA256: b.SHA2
 // progress Target is its target and Upgrade that move: no apply goes back. When that target is the BOM of an earlier
 // build, Replacement is the move to this build's. An installed BOM this build does not embed blocks with
 // bom_unsupported. Changes of an installed platform are the control plane counts above what a run built (whether the
-// new machines fit needs a read of Proxmox, which the route adds to Blocking: Preflight.GrowthBlocking) and the
-// address of the platform cluster's ArgoCD where the settings differ from what a run built (argoAccessChange).
+// new machines fit needs a read of Proxmox, which the route adds to Blocking: Preflight.GrowthBlocking), the
+// address of the platform cluster's ArgoCD and the bounds of the groups that autoscale where the settings differ from
+// what a run built (argoAccessChange, autoscaleChanges; the route completes the latter with NeedAutoscale).
 func PlanFor(in *Installation, target string) (Plan, error) {
 	cur, err := Current()
 	if err != nil {
@@ -181,6 +186,8 @@ func PlanFor(in *Installation, target string) (Plan, error) {
 		}
 	}
 	p.Changes = append(p.Changes, in.storeTLSChanges()...)
+	p.Changes = append(p.Changes, in.databaseChanges()...)
+	p.Changes = append(p.Changes, in.autoscaleChanges(nil)...) // NeedAutoscale adds what the site says
 	if _, ok := Lookup(in.Status.BOM.SHA256); !ok {
 		p.Blocking = append(p.Blocking, ErrBOMNotHere.Error())
 		return p, nil
@@ -255,6 +262,169 @@ func (in *Installation) argoAccessChange() *PlanChange {
 		}
 	}
 	return c
+}
+
+// platformAnnouncers is announcers of the settings under b.
+func (in *Installation) platformAnnouncers(b *BOM) []string {
+	var groups []RenderNodeGroup
+	for _, g := range in.Spec.platformCluster().NodeGroups {
+		groups = append(groups, renderGroup(g))
+	}
+	return announcers(b, groups)
+}
+
+// everyAnnounces reports an installed platform of which no run has named the machines that answer for the load balancer
+// addresses. It stays so, also through an upgrade: naming them moves addresses, which only a run that changes machines
+// does (nameAnnouncers).
+func (in *Installation) everyAnnounces() bool {
+	return in.Installed() && (len(in.Status.Clusters) == 0 || in.Status.Clusters[0].Announcers == nil)
+}
+
+// changedGroups are the node groups whose machines the settings change against live, the platform cluster's Application on
+// the seed: more or fewer, of another size, on other nodes, on another store, or autoscaled from now on. templates, when
+// given, are the node templates of the run: another one replaces the machines too.
+func (in *Installation) changedGroups(live map[string]any, templates map[string]int) []string {
+	values := dig(live, "spec", "source", "helm", "valuesObject")
+	groups, _ := dig(values, "nodeGroups").([]any)
+	var out []string
+	for _, g := range in.Spec.platformCluster().NodeGroups {
+		i := slices.IndexFunc(groups, func(v any) bool { return dig(v, "name") == g.Name })
+		if i < 0 {
+			continue
+		}
+		// A node's template and its share of the machines, whatever the order of the nodes.
+		shares := func(pins []string, n int) map[string]int { // "<node>=<vmid>"
+			out := map[string]int{}
+			for j, pin := range pins {
+				if len(templates) == 0 {
+					pin, _, _ = strings.Cut(pin, "=")
+				}
+				out[pin] = evenShare(n, len(pins), j)
+			}
+			return out
+		}
+		var pins []string
+		for _, node := range g.Nodes {
+			pins = append(pins, fmt.Sprintf("%s=%d", node, templates[node]))
+		}
+		count, _ := dig(groups[i], "machineCount").(float64)
+		had := shares(strings.Split(fmt.Sprint(dig(groups[i], "machineImageId")), ","), int(count))
+		same := dig(values, "proxmox", "storage") == in.Spec.Storage.Boot && maps.Equal(had, shares(pins, g.floor())) && scaled(g) == (dig(groups[i], "autoscale") == true) &&
+			sameJSON([]any{dig(groups[i], "machineCores"), dig(groups[i], "machineMemoryMiB"), dig(groups[i], "machineRootVolume", "diskSize")},
+				[]any{g.Cores, g.MemoryMiB, g.DiskGiB})
+		if !same {
+			out = append(out, g.Name)
+		}
+	}
+	return out
+}
+
+// notToAnswer are the groups of answer that are not in to and whose machines come or go: in this run (changed), or by the
+// autoscaler. While there is one, the groups that are not in to stop answering before the machines change.
+func (in *Installation) notToAnswer(answer, to, changed []string) []string {
+	var out []string
+	for _, g := range in.Spec.platformCluster().NodeGroups {
+		if slices.Contains(answer, g.Name) && !slices.Contains(to, g.Name) && (scaled(g) || slices.Contains(changed, g.Name)) {
+			out = append(out, g.Name)
+		}
+	}
+	return out
+}
+
+// ReadChangedGroups is changedGroups of the live site, for the plan.
+func ReadChangedGroups(ctx context.Context, in *Installation, sec *Secrets) ([]string, error) {
+	seed, err := storedSeed(in, sec)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second) // a seed that is down must not hold the page
+	defer cancel()
+	live, err := seed.GetApplication(ctx, argoNamespace, ClusterName)
+	if err != nil {
+		return nil, err
+	}
+	return in.changedGroups(live, in.Spec.NodeImage.Templates), nil // none in mode bom: the run finds those
+}
+
+// NeedAnnouncers adds the row announcers to the apply and to the moves of p. read (ReadChangedGroups) is called once, and
+// only when a BOM of p can name the machines that answer. A site that cannot be read shows no changed machine: the run
+// cannot start there either, and reads it again.
+func (p *Plan) NeedAnnouncers(in *Installation, read func() ([]string, error)) {
+	if !in.Installed() || len(in.Spec.Clusters) == 0 || len(in.Status.Clusters) == 0 {
+		return
+	}
+	read = sync.OnceValues(read)
+	row := func(rows []PlanChange, from, to BOMRef, replaces bool) []PlanChange {
+		a, okA := Lookup(from.SHA256)
+		b, okB := Lookup(to.SHA256)
+		if !okA || !okB || in.platformAnnouncers(b.BOM) == nil {
+			return rows
+		}
+		changed := speakerGroups
+		if !replaces {
+			changed, _ = read()
+		}
+		return append(rows, in.announcersChange(a.BOM, b.BOM, changed)...)
+	}
+	if in.Status.TargetBOM == nil { // else the row is the upgrade's
+		p.Changes = row(p.Changes, p.Target, p.Target, false)
+	}
+	for _, u := range []*Upgrade{p.Upgrade, p.Replacement} {
+		if u != nil {
+			u.Changes = row(u.Changes, u.From, u.To, hasMachines(u.Changes))
+		}
+	}
+}
+
+// announcersChange is the plan row announcers of an installed platform for a run from BOM from to BOM b (the same on an
+// apply) that changes the machines of the groups changed: whether another set of machines is to answer for the load
+// balancer addresses afterwards, and whether a machine that answers comes or goes. nil when neither.
+func (in *Installation) announcersChange(from, b *BOM, changed []string) []PlanChange {
+	to, had := in.platformAnnouncers(b), in.Status.Clusters[0].Announcers
+	answer := had
+	if had == nil {
+		answer = speakerGroups
+	}
+	leave := in.notToAnswer(answer, to, changed)
+	joins := slices.DeleteFunc(slices.Clone(to), func(g string) bool { return !slices.Contains(changed, g) })
+	early := in.platformAnnouncers(from) == nil // stage 7 comes before the chart that can name them
+	moves := !early && (len(leave) > 0 || (had != nil && !slices.Equal(had, to)))
+	if !moves && len(joins) == 0 && len(leave) == 0 {
+		return nil
+	}
+	c := PlanChange{Cluster: ClusterName, Name: "announcers", From: "the machines of every group", Class: ClassChart, Stage: stageCluster}
+	if had != nil {
+		c.From = "the machines of " + strings.Join(had, ", ")
+	}
+	c.To = c.From
+	var says []string
+	if moves {
+		c.To = "the machines of " + strings.Join(to, ", ")
+		if len(leave)+len(joins) == 0 {
+			c.Stage = stageWorkloadPlatform
+		}
+		says = append(says, "Only these machines answer for the load balancer addresses (tenant cluster APIs, databases, ArgoCD, the S3 gateway, sandbox-proxy). An address that another "+
+			"machine answers for now moves, and a connection open to it can be cut. A group whose machines this run changes stops answering in stage "+stageCluster+
+			", before that, and a group that is to answer starts in stage "+stageWorkloadPlatform+": when both happen an address can move twice. Afterwards a machine that joins or leaves another group moves no address.")
+	} else if len(leave) > 0 {
+		says = append(says, "The machines of "+strings.Join(leave, ", ")+" change before stage "+stageWorkloadPlatform+" brings the chart that names the machines which answer for the load "+
+			"balancer addresses: one that joins can disturb every address for some seconds. If the settings change these machines, make the upgrade first with the settings as they were, "+
+			"then change them.")
+	}
+	if len(joins) > 0 {
+		says = append(says, "The machines of "+strings.Join(joins, ", ")+" answer for the load balancer addresses and change: one that joins can disturb every address for some seconds, "+
+			"and an address of one that leaves moves.")
+	}
+	if !early && in.soleAnnouncer(to) {
+		says = append(says, "The settings let the group system have one machine and no other group has a fixed size: while that machine is away NO address answers. Give system two machines.")
+	}
+	c.Impact = strings.Join(says, " ")
+	return []PlanChange{c}
+}
+
+// soleAnnouncer reports that groups are system alone and the settings give system one machine.
+func (in *Installation) soleAnnouncer(groups []string) bool {
+	return len(groups) == 1 && slices.ContainsFunc(in.Spec.platformCluster().NodeGroups, func(g NodeGroup) bool { return g.Name == GroupSystem && g.floor() < 2 })
 }
 
 // move decides the BOM an apply of in runs with. target is the sha256 the apply names ("" = none): without one an
@@ -392,13 +562,14 @@ func move(in *Installation, target string) (run Embedded, up *Upgrade, err error
 
 // carries reports that this build's BOM cur takes the place of the unfinished target mid of an upgrade from from: the
 // two name the same Kubernetes version, node image, kube-vip, k3s, seed image, providers and third-party charts but
-// cert-manager, and differ only in what a run moves without replacing a machine (the release line, the tenant charts,
-// the product's own charts and cert-manager at a version that lists the other in upgradeFrom), and the installed BOM
-// may move to cur as well, because each component stands at one of the two. A cur that moves cert-manager carries no
-// unfinished roll or k3s move: the move from the installed BOM then has machines or seed rows, and Classify's pair gate
-// refuses cert-manager's. Then nothing a run of the unfinished upgrade has reached is rendered otherwise under cur: the
-// seed's k3s, the node image's templates and the roll's step keep their meaning, and the units the roll has not reached
-// render with cur's cluster chart. A development BOM is never a target, so it carries nothing.
+// those thirdPartyMoves allows, and differ only in what a run moves without replacing a machine (the release line,
+// the tenant charts, the product's own charts and an allow-listed third-party chart at a version that lists the other
+// in upgradeFrom), and the installed BOM may move to cur as well, because each component stands at one of the two. A
+// cur that moves a third-party chart carries no unfinished roll or k3s move: the move from the installed BOM then has
+// machines or seed rows, and Classify's pair gate refuses the third-party rows. Then nothing a run of the unfinished
+// upgrade has reached is rendered otherwise under cur: the seed's k3s, the node image's templates and the roll's step
+// keep their meaning, and the units the roll has not reached render with cur's cluster chart. A development BOM is
+// never a target, so it carries nothing.
 func carries(from, mid, cur Embedded) bool {
 	if strings.HasSuffix(cur.Release, "-dev") {
 		return false
@@ -417,40 +588,260 @@ func carries(from, mid, cur Embedded) bool {
 }
 
 // capmoxSwapImpact is the impact of the images.capmox row.
-func capmoxSwapImpact(to *BOM) string {
+func capmoxSwapImpact(from, to *BOM) string {
 	_, v, _ := strings.Cut(to.CAPI.Seed.Infrastructure, ":")
+	identity, back := "", "ghcr.io/ionos-cloud/cluster-api-provider-proxmox:"+v
+	if capmoxBuild(to) >= capmoxChecksIdentity {
+		identity = " It also deletes no VM that is not the machine's: one that took the number of a machine deleted a moment before stays."
+	}
+	if from.Images.CAPMOX != "" {
+		back = from.Images.CAPMOX
+	}
 	return "The Deployment " + capmoxNamespace + "/" + capmoxDeploy + " (the Cluster API provider for Proxmox) gets this image on the seed at the start of stage " +
 		stageCluster + " and on the platform cluster at the start of stage " + stageWorkloadPlatform + ". The provider version stays " + v + ": the image is that version " +
-		"built with go-proxmox v0.12.0, which deletes machines on pve-manager 9.2.30 and later (the upstream " + v + " image deletes none there). Each cluster starts " +
+		"built with go-proxmox v0.12.0, which deletes machines on pve-manager 9.2.30 and later (the upstream " + v + " image deletes none there)." + identity + " Each cluster starts " +
 		"one new provider pod and removes the old one when the new one is Ready; while they change, Cluster API creates, repairs and deletes no machine. " +
 		"No pod of a tenant restarts and no VM is touched. The run goes on only when the new pod is available: before it replaces or deletes any machine. " +
 		"The way back, by hand on each of the two clusters: kubectl -n " + capmoxNamespace + " set image deploy/" + capmoxDeploy + " " + capmoxContainer +
-		"=ghcr.io/ionos-cloud/cluster-api-provider-proxmox:" + v + ". Not tried on a lab."
+		"=" + back + ". Not tried on a lab."
 }
 
 // later ends the reason of every change this release does not make.
 const later = "not supported by this release: "
 
-// thirdPartyMove reports a third-party component an upgrade may move by its chart version, under the rules of the
-// product's own charts (a version whose entry lists the installed one in upgradeFrom: the release read that pair's
-// upgrade notes and compared the render, TestCertManagerMoveRenders) and only in a pair with no seed or machines row.
-// cert-manager alone, by its component and its chart name: the case before it in Classify holds repo, chart name,
-// values, wave and namespace equal to the installed entry.
+// thirdPartyChart is one third-party component an upgrade may move: its cluster, its component name and its chart's
+// name. All three together match: renaming the component would move its ArgoCD Application too (a new name, the old
+// one pruned), which is not a chart move.
+type thirdPartyChart struct {
+	cluster, name, chart string
+}
+
+// thirdPartyMoves are the third-party charts an upgrade may move (docs/managed-services.md, "Third-party chart
+// moves"): cert-manager on the seed and on the platform cluster, and the platform cluster's cilium, CloudNativePG
+// (component cnpg, chart cloudnative-pg), barman-cloud (chart plugin-barman-cloud), kamaji-crds, kamaji, kamaji-etcd,
+// proxmox-csi (chart proxmox-csi-plugin) and the database engines' operators (mariadb-operator), which a release also
+// adds through this list (Classify). kamaji and kamaji-crds move together (BOM.Validate). Each moves
+// under the rules of the product's own charts: to a version whose entry lists the installed one in upgradeFrom (the
+// release read that pair's upgrade notes and compared the render, thirdPartyReads and TestThirdPartyMoveRenders in
+// upgrade_chart_test.go), with every other field of the component unchanged and values changed only by the pair's
+// sanctioned delta (thirdPartyDeltas); and only in a pair that changes no k3s, Kubernetes version or node image (the
+// pair gate in Classify). The tenant charts (tenantCharts) are not components and already move as record only. The
+// other third-party charts (argocd, metallb, rustfs) are refused.
+var thirdPartyMoves = []thirdPartyChart{
+	{ClusterSeed, "cert-manager", "cert-manager"},
+	{ClusterWorkload, "cert-manager", "cert-manager"},
+	{ClusterWorkload, "cilium", "cilium"},
+	{ClusterWorkload, "cnpg", "cloudnative-pg"},
+	{ClusterWorkload, barmanCloud, "plugin-barman-cloud"},
+	{ClusterWorkload, "kamaji-crds", "kamaji-crds"},
+	{ClusterWorkload, "kamaji", "kamaji"},
+	{ClusterWorkload, "kamaji-etcd", "kamaji-etcd"},
+	{ClusterWorkload, "mariadb-operator", "mariadb-operator"},
+	{ClusterWorkload, "proxmox-csi", "proxmox-csi-plugin"},
+}
+
+// thirdPartyMove reports whether thirdPartyMoves allows an upgrade to move c on its cluster.
 func thirdPartyMove(c *Component) bool {
-	return c.Name == "cert-manager" && c.Chart.Name == "cert-manager"
+	return slices.Contains(thirdPartyMoves, thirdPartyChart{c.Cluster, c.Name, c.Chart.Name})
+}
+
+// thirdPartyNames is the list of charts thirdPartyMoves allows, in the table's order, for the reason every other
+// third-party chart is refused with.
+func thirdPartyNames() string {
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range thirdPartyMoves {
+		if !seen[m.chart] {
+			seen[m.chart] = true
+			out = append(out, m.chart)
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+// thirdPartyDelta is the values change an allow-listed third-party move may make besides its chart version: the
+// chart (cluster, component and chart name, as thirdPartyMoves), the installed and the target chart versions, and the
+// values the target BOM entry lays over the installed entry's (applyValuesDelta: a leaf replaces the installed one,
+// nil removes an installed key, a map merges key by key).
+type thirdPartyDelta struct {
+	thirdPartyChart
+	from, to string
+	values   map[string]any
+}
+
+// thirdPartyDeltas are the sanctioned values deltas, one row per move that needs one: a third-party chart sometimes
+// reads a value for the move alone (a compatibility version the chart checks while it upgrades, as Cilium's
+// upgradeCompatibility names the minor the cluster was installed with), and the release that moves it then writes that
+// value into the target BOM entry. The value stays in the installed entry after the move, and the next hop's row may
+// replace it. A move the table has no row for changes no values: any other values change, and a delta row for another
+// pair of versions, is refused as before. Cilium 1.18.16 to 1.19.12 needs none: it renders the same bytes with
+// upgradeCompatibility "1.18" and without it (the chart's newest default that reads it is of 1.18).
+//   - kamaji: resources, because the chart's default limits (200m CPU, 100Mi) restart the controller in a loop once a
+//     tenant cluster exists (#1094), and telemetry off (the chart reports to its vendor unless told not to).
+//   - kamaji-etcd: the etcd server's image, newer than the chart's (etcd's RBAC separates the tenants), and the
+//     defragmentation the new chart and the new Kamaji can schedule. etcd 3.6.18 is also the first 3.6 that makes the
+//     rename at the end of a defragmentation durable, so the schedule comes with the image and not before it.
+var thirdPartyDeltas = []thirdPartyDelta{
+	{thirdPartyChart{ClusterWorkload, "kamaji", "kamaji"}, "26.11.2-edge", "26.12.4-edge", map[string]any{
+		"resources": map[string]any{"limits": map[string]any{"cpu": "1", "memory": "512Mi"}, "requests": map[string]any{"cpu": "100m", "memory": "128Mi"}},
+		"telemetry": map[string]any{"disabled": true},
+	}},
+	{thirdPartyChart{ClusterWorkload, "kamaji-etcd", "kamaji-etcd"}, "0.18.1", "0.19.0", map[string]any{
+		"image": map[string]any{"repository": "quay.io/coreos/etcd", "tag": "v3.6.18@sha256:e7cdad1d740f7bc56a7a7e74fcb25a69da77cf73794d9c196023c9d848fc084f"},
+		"datastore": map[string]any{"defragmentation": map[string]any{"schedule": "0 3 * * 0", "timeZone": "Etc/UTC",
+			"rule":  "dbSizeFree > 200*1024*1024 && dbSize + dbSizeInUse < dbQuota*0.9",
+			"image": "ghcr.io/ahrtr/etcd-defrag:v0.48.0@sha256:7b579eff06a7e2feeb16360f67a7540dfa1b8365456df417b80df94b3f9b44b5"}},
+	}},
+}
+
+// thirdPartyDeltaFor is the values delta sanctioned for the move of chart from version from to version to: nil when
+// the pair has none. A row never matches the same version twice: a values-only change is no move.
+func thirdPartyDeltaFor(c *Component, from, to string) map[string]any {
+	if from == to {
+		return nil
+	}
+	for _, d := range thirdPartyDeltas {
+		if d.thirdPartyChart == (thirdPartyChart{c.Cluster, c.Name, c.Chart.Name}) && d.from == from && d.to == to {
+			return d.values
+		}
+	}
+	return nil
+}
+
+// applyValuesDelta lays over on base as a sanctioned change: a leaf in over replaces the installed one, a nil
+// removes an installed key and a map merges key by key. base is not modified. (mergeValues refuses a disagreeing
+// leaf, which is right for a run's values against the BOM: a delta is the sanction, so it wins.)
+func applyValuesDelta(base, over map[string]any) map[string]any {
+	out := maps.Clone(base)
+	if out == nil {
+		out = map[string]any{}
+	}
+	for k, v := range over {
+		if v == nil {
+			delete(out, k)
+			continue
+		}
+		if vm, ok := v.(map[string]any); ok {
+			bm, _ := out[k].(map[string]any)
+			out[k] = applyValuesDelta(bm, vm)
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// thirdPartyValuesOK reports whether t's values are the ones an upgrade from f may move t to: equal to the installed
+// entry's, or, for an allow-listed third-party chart, the installed ones with the pair's sanctioned delta laid over
+// them (applyValuesDelta: a delta leaf replaces the installed value, nil removes a key) and nothing else: a value the
+// delta does not name, in the installed entry or in the target, is not a delta and is refused.
+func thirdPartyValuesOK(f, t *Component) bool {
+	if reflect.DeepEqual(f.Values, t.Values) {
+		return true
+	}
+	d := thirdPartyDeltaFor(t, f.Chart.Version, t.Chart.Version)
+	if d == nil || !thirdPartyMove(t) {
+		return false
+	}
+	out := applyValuesDelta(f.Values, d)
+	// A target entry with no values decodes as nil, while a delta that removes the last installed key leaves {}.
+	if len(out) == 0 && len(t.Values) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(out, t.Values)
 }
 
 // certManagerImpact is the impact of a cert-manager row.
 const certManagerImpact = "cert-manager moves to the new chart version. ArgoCD applies its CRDs in place (v1 stays the only version) and removes what " +
 	"the new chart no longer renders. Each of the controller, cainjector and webhook Deployments starts its new pod and removes the old one only " +
 	"when the new one is Ready; the three roll together. The wave waits until ArgoCD reports the three Deployments rolled (Healthy against the " +
-	"new chart) and the sync, the chart's startupapicheck Job included, Succeeded. Certificates and their Secrets stay. On a lab (one sample) " +
-	"the run took 3 minutes 8 seconds, about a minute and a half per cluster, no Certificate was issued again and no webhook refused a request; " +
+	"new chart) and the sync, the chart's startupapicheck Job included, Succeeded. Certificates and their Secrets stay. On a lab (one sample, " +
+	"v1.20.2 to v1.21.3) the run took 3 minutes 8 seconds, about a minute and a half per cluster, no Certificate was issued again and no webhook refused a request; " +
 	"a one-node seed's API was slow for about half a minute while it pulled the new images. The webhooks of Cluster API and Kamaji keep their " +
 	"certificates. No pod of a tenant restarts, no machine is replaced and nothing " +
 	"is written on Proxmox, so no seed backup is needed. There is no way back: a platform does not go back to a BOM, and cert-manager documents no " +
 	"downgrade; its upgrade guide advises a backup of the cert-manager resources first (kubectl get certificates,issuers,clusterissuers -A -o yaml " +
 	"on the seed and on the platform cluster)."
+
+// cnpgPrimaryRestart is how CloudNativePG replaces the pods of one database, for the two rows that make it do so.
+const cnpgPrimaryRestart = "The run first sets on each database that a restart closes open connections after 5 seconds; without that a database " +
+	"with connected clients would be away for over three minutes. A database with one instance does not answer until its pod is back: 20 to 40 seconds " +
+	"on a test cluster, plus the pull of a new image and the time a volume takes. One with more instances replaces its replicas first, " +
+	"one at a time; then the primary's pod is deleted and created again in place, with NO switchover to a replica, and the database takes no writes until " +
+	"that pod is Ready. Meanwhile only the read-only endpoint of a PostgreSQL database still answers, from the replicas. Open connections are cut and " +
+	"applications must reconnect. "
+
+// thirdPartyRestarts is, by chart, what a move restarts and what stops meanwhile, as the release that pins it read it
+// (cert-manager's is in certManagerImpact). A chart without an entry names the release notes. Read in upstream's
+// documents and source, not on a lab:
+//   - cloudnative-pg: docs/src/installation_upgrade.md ("Upgrades") and rolling_update.md of v1.30: an operator update rolls
+//     every cluster at once, unless ENABLE_INSTANCE_MANAGER_INPLACE_UPDATES is on, which the product does not set. The
+//     prose mentions a switchover, but the database chart sets no primaryUpdateMethod, so the default "restart" holds:
+//     updatePrimaryPod (internal/controller/cluster_upgrade.go, the same in v1.30.1 and v1.30.2) deletes the primary's pod and handleSwitchover
+//     elects no other primary until every instance is Ready. The plugin's sidecar takes the same path.
+//   - plugin-barman-cloud: the plugin's Deployment is Recreate (web/docs/installation.mdx). The operator compares each
+//     pod with what the plugin would inject now (checkPodSpecIsOutdated), and the sidecar's image is the plugin's version.
+//   - kamaji: a changed control plane Deployment is rolled out blue/green (docs/content/guides/upgrade.md). 26.12.4-edge
+//     builds the one of 26.11.2-edge for a shared etcd (internal/builders/controlplane/deployment.go) and adds
+//     --keepalive-time to the konnectivity agent (internal/resources/konnectivity/agent.go), a DaemonSet in the tenant's
+//     cluster.
+//   - kamaji-etcd: one member (render.go), so a restart is a gap; the tenant API server's probes are Kamaji's
+//     defaultProbe (/livez every 10 seconds, three failures). etcd 3.6.12 to 3.6.18 on one data directory, with the
+//     chart's flags and etcd's users on, was run with the two released binaries on a workstation: data, revision, users
+//     and roles stay.
+//   - cilium and proxmox-csi-plugin: thirdPartyReads (upgrade_chart_test.go) names what was read.
+var thirdPartyRestarts = map[string]string{
+	"cilium": "The Cilium agent and its Envoy proxy are each replaced on up to two nodes at a time, and the one operator pod once. While a node's agent is down, " +
+		"its loaded programs keep forwarding and keep the policies: upstream expects little or no effect on connections that meet no policy or an " +
+		"L3/L4 policy. Until that agent is Ready the node starts no new pod and applies no new or changed policy, and DNS lookups through Cilium's " +
+		"DNS proxy fail there: those of every sandbox on the platform cluster, and of every function with network rules of its own. kube-proxy and MetalLB are not restarted. " +
+		"Not tried on a lab. Upstream asks for a pre-flight check before the move; the run makes none (docs/managed-services.md, \"A Cilium move\").",
+	"proxmox-csi-plugin": "The node plugin is replaced one node at a time and the one controller pod once. A mounted volume stays mounted: the driver is not in " +
+		"the path of its reads and writes. While the controller is replaced no volume is created, attached, detached, resized or deleted, and while a " +
+		"node's plugin is replaced none is mounted or unmounted there: a pod that needs it waits, and Kubernetes tries again. The StorageClass std does " +
+		"not change. Not tried on a lab.",
+	"cloudnative-pg": "The CloudNativePG operator restarts. A new operator version then RESTARTS EVERY PostgreSQL and FerretDB database of the " +
+		"tenants, all at about the same time: each database pod carries the operator's instance manager and is created again with the new one. " + cnpgPrimaryRestart +
+		"The data volumes stay. Tell the tenants before you start. " +
+		"The databases of other engines do not restart.",
+	"plugin-barman-cloud": "The backup plugin's pod is stopped before the new one starts, so no backup starts for a moment. A new plugin version " +
+		"then RESTARTS EVERY PostgreSQL and FerretDB database with backups turned on: the plugin runs as a sidecar in each of their pods, and a pod with another " +
+		"sidecar image is created again. " + cnpgPrimaryRestart + "The data volumes and the stored backups stay. A database without " +
+		"backups does not restart for this row. When cnpg moves in the same upgrade, a database with backups restarts once or twice.",
+	"kamaji-crds": "The Kamaji CRDs (DataStore, KubeconfigGenerator, TenantControlPlane) are updated in place, before the kamaji controller of the same " +
+		"version starts in a later wave; until then the installed controller runs with the new CRDs. The chart has no pod, so nothing restarts for this " +
+		"row. ArgoCD never prunes this component: a CRD the new chart no longer renders stays, with every object of its kind.",
+	"kamaji-etcd": "etcd restarts, and meanwhile the API server of EVERY tenant cluster fails: one etcd server holds the state of all of them. The old pod " +
+		"stops first and the node then pulls the new image, so the pull is part of the gap. In that time kubectl and every controller in the tenant clusters fail, and " +
+		"no tenant cluster is created, changed, scaled or deleted; pods that run there keep running. A tenant API server that does not reach etcd for about half " +
+		"a minute is restarted, with a growing back-off, so some answer again only minutes after etcd does: the run waits for them before the next wave. " +
+		"The data stays: the StatefulSet is updated in place and keeps its volume, its certificates and etcd's users, and etcd 3.6.18 opens what 3.6.12 wrote. " +
+		"The move also schedules a defragmentation, Sundays at 03:00 UTC: it does nothing unless at least 200 MiB can be won back, and while it does, the " +
+		"tenant API servers wait, for seconds on a small database. Not tried on a lab. Tell the tenants before you start.",
+	"kamaji": "The Kamaji controller restarts at the new version, after its CRDs (kamaji-crds) are in, with more CPU and memory than the chart gives " +
+		"it and with its reports to the vendor turned off. The new pod starts before the old one stops. While the new one takes over, tenant clusters are not created, changed, scaled or deleted for a short time. The API servers of existing ones are Deployments of their own and " +
+		"keep serving. The new controller then reads every tenant control plane. It renders the API servers as before, so none restarts. It gives the konnectivity " +
+		"agent a new flag, so in every tenant cluster the agent's pods are replaced, one node at a time: kubectl logs and exec, and calls of the API server to a " +
+		"webhook in the cluster, can fail for a moment. Not tried on a lab.",
+}
+
+// thirdPartyImpact is the impact of an allow-listed third-party chart row. cert-manager's is what its release measured
+// and read (certManagerImpact); the others say what the chart's Application move does and what it restarts
+// (thirdPartyRestarts, from upstream's documents and source, not from a lab), or name the release notes of the move for that.
+func thirdPartyImpact(c *Component) string {
+	if c.Chart.Name == "cert-manager" {
+		return certManagerImpact
+	}
+	restarts := thirdPartyRestarts[c.Chart.Name]
+	if restarts == "" {
+		restarts = "What the move restarts, and what stops meanwhile, is in the notes of this release (docs/managed-services.md, " +
+			"\"Third-party chart moves\")."
+	}
+	return c.Name + " moves to the new chart version. ArgoCD syncs only the objects the new chart renders differently, and the chart's own rollout " +
+		"replaces the pods it changed. " + restarts + " The release read the pair's upgrade notes and compared the render before it listed the installed " +
+		"version in upgradeFrom. No machine of the platform cluster is replaced and nothing is written on Proxmox, so no seed backup is needed. " +
+		"There is no way back: a platform does not go back to a BOM."
+}
 
 // k3sVersion splits "v1.35.10+k3s1" into major, minor, patch and the k3s build.
 func k3sVersion(v string) (n [4]int, err error) {
@@ -489,13 +880,16 @@ func slug(v string) string { return strings.ReplaceAll(v, "+", "-") }
 // Classify lists every difference between two BOMs for a move from from to to, each with its class. This release moves
 // a platform only when the BOMs differ in the product's own charts: the release line, the tenant charts, and the charts
 // of our own repository (proxcloud-platform as capi, capi-tenant and platform; proxmox-kamaji-cluster as pc-platform)
-// at a version whose entry lists the old one in upgradeFrom; in cert-manager (thirdPartyMove) by the same rule, but
-// only in a pair that changes no k3s, Kubernetes version or node image; and in the seed's k3s, by a patch, a k3s build
-// or one minor up (class seed, with what the run writes on the seed as class site). Everything else is refused with its
-// reason: the seed image, clusterctl and the providers, every other third-party chart, and a component that is added,
-// removed or changed in anything but its chart version. The Kubernetes version (never back, at most one minor up), the
-// node image and, together with a new node image, kube-vip are class machines when the target's cluster chart can
-// order a rollout: the run then replaces every machine of the platform cluster (roll.go).
+// at a version whose entry lists the old one in upgradeFrom; in a third-party chart of thirdPartyMoves by the same rule
+// (cluster, component name and chart name together; values changed only by the pair's sanctioned delta,
+// thirdPartyDeltas), but only in a pair that changes no k3s, Kubernetes version or node image; and in the seed's k3s,
+// by a patch, a k3s build or one minor up (class seed, with what the run writes on the seed as class site). Everything
+// else is refused with its reason: the seed image, clusterctl and the providers, a third-party chart not on the
+// allow-list (with upgradeFrom or not), and a component that is added, removed or changed in anything but its chart
+// version (a feature component marked Feature and one of ours or on the allow-list is added, class added). The
+// Kubernetes version (never back, at most one minor up), the node image and, together with a new node image, kube-vip
+// are class machines when the target's cluster chart can order a rollout: the run then replaces every machine of the
+// platform cluster (roll.go).
 func Classify(from, to *BOM) []PlanChange {
 	out := []PlanChange{}
 	pin := func(name, f, t, class, text string) {
@@ -579,7 +973,7 @@ func Classify(from, to *BOM) []PlanChange {
 			"It finds every provider at its version and installs nothing: the provider versions do not change. No provider pod and no pod of a tenant restarts for it.")
 	// From "" is a BOM of the releases before the pin: the platform then runs the upstream image of the same version.
 	if f, t := from.Images.CAPMOX, to.Images.CAPMOX; f != t && t != "" {
-		out = append(out, PlanChange{Name: "images.capmox", From: f, To: t, Class: ClassProviderImage, Stage: stageCluster, Impact: capmoxSwapImpact(to)})
+		out = append(out, PlanChange{Name: "images.capmox", From: f, To: t, Class: ClassProviderImage, Stage: stageCluster, Impact: capmoxSwapImpact(from, to)})
 	} else {
 		pin("images.capmox", f, t, ClassRefused, "a platform that runs this release's build of the proxmox provider does not go back to a BOM without one")
 	}
@@ -630,11 +1024,13 @@ func Classify(from, to *BOM) []PlanChange {
 			out = append(out, PlanChange{Cluster: t.Cluster, Name: t.Name, To: t.Chart.Version, Class: ClassAdded, Stage: stageWorkloadPlatform, Wave: &wave,
 				Impact: "New in this release: the CloudNativePG barman-cloud backup plugin (" + t.Chart.Name + " " + t.Chart.Version + ") is applied in " + namespace + " in its wave, " +
 					"with its barmancloud.cnpg.io CRDs and its controller. No engine pod of a database restarts and no machine is replaced."})
-		case f == nil && (t.Feature != "" && (ownPackage(t.Chart.Repo) || t.Feature == FeatureObjectStore) || t.Name == servicesGateway && to.Feature(FeatureObjectStore) != nil):
+		case f == nil && (t.Feature != "" && (ownPackage(t.Chart.Repo) || t.Feature == FeatureObjectStore || thirdPartyMove(t)) || t.Name == servicesGateway && to.Feature(FeatureObjectStore) != nil):
 			// An addition an upgrade makes: a chart rendered only for an installation whose settings ask for its
 			// feature (BOM.For). For every other installation the move changes nothing of it. The object store pair is
 			// a third-party chart (rustfs) and its gateway front follows the same feature: the pair is added together
-			// and the gateway only with both stores declared.
+			// and the gateway only with both stores declared. A third-party operator chart (the DB engines' operators)
+			// is added the same way: it is marked with its feature, and it is on thirdPartyMoves, the allow-list of
+			// third-party charts a release reads and moves.
 			wave := t.Wave
 			feature, setting := t.Feature, t.Feature
 			if setting == FeatureObjectStore || feature == "" {
@@ -643,22 +1039,30 @@ func Classify(from, to *BOM) []PlanChange {
 			if feature == "" {
 				feature = FeatureObjectStore
 			}
+			if databaseOperatorOf(t) != nil {
+				setting = "databases"
+			}
 			out = append(out, PlanChange{Cluster: t.Cluster, Name: t.Name, To: t.Chart.Version, Class: ClassAdded, Stage: stageWorkloadPlatform, Wave: &wave,
 				Impact: "New in this release, and rendered only when the settings ask for it (feature " + feature + ", spec." + setting + "): nothing is synced for it on a " +
 					"platform whose settings do not. No pod of a tenant restarts and no machine is replaced."})
 		case f == nil:
 			refuse(t, "", t.Chart.Version, "a component is added to an installed platform only by a later release")
 		case f.Wave != t.Wave || f.Install != t.Install || f.Namespace != t.Namespace || f.Group != t.Group || f.Stateful != t.Stateful ||
-			f.Chart.Repo != t.Chart.Repo || f.Chart.Name != t.Chart.Name || !reflect.DeepEqual(f.Values, t.Values):
+			f.Chart.Repo != t.Chart.Repo || f.Chart.Name != t.Chart.Name || !thirdPartyValuesOK(f, t):
 			refuse(t, f.Chart.Version, t.Chart.Version, "the component's wave, install mode, namespace, node group, chart source or values changed, and a run moves only a chart version")
 		case f.Chart.Version == t.Chart.Version && f.Chart.Digest == t.Chart.Digest:
 		case !ownPackage(t.Chart.Repo) && !thirdPartyMove(t):
 			refuse(t, f.Chart.Version+"@"+f.Chart.Digest, t.Chart.Version+"@"+t.Chart.Digest,
-				"a third-party chart is upgraded only by a later release (this one moves the product's own charts and cert-manager)")
+				"a third-party chart is upgraded only by a later release (this one moves the product's own charts and "+thirdPartyNames()+")")
 		case f.Chart.Version == t.Chart.Version:
 			refuse(t, f.Chart.Digest, t.Chart.Digest, "the same chart version with another digest: a published chart version does not change")
 		case !slices.Contains(t.UpgradeFrom, f.Chart.Version):
-			refuse(t, f.Chart.Version, t.Chart.Version, fmt.Sprintf("version %s is not in upgradeFrom of %s: the release did not check this move", f.Chart.Version, t.Chart.Version))
+			why := fmt.Sprintf("version %s is not in upgradeFrom of %s: the release did not check this move", f.Chart.Version, t.Chart.Version)
+			if len(t.UpgradeFrom) > 0 {
+				why += ". It checked the move from " + strings.Join(t.UpgradeFrom, ", ") + ": first finish an upgrade to a release that pins " +
+					"such a version, with that release's build, then start this one"
+			}
+			refuse(t, f.Chart.Version, t.Chart.Version, why)
 		default:
 			wave := t.Wave
 			c := PlanChange{Cluster: t.Cluster, Name: t.Name, From: f.Chart.Version, To: t.Chart.Version, Class: ClassChart, Stage: stageSeedPlatform, Wave: &wave,
@@ -678,7 +1082,7 @@ func Classify(from, to *BOM) []PlanChange {
 					"an object differently; the hook then finds every provider at its version and changes nothing. No pod of a tenant restarts."
 			}
 			if !ownPackage(t.Chart.Repo) {
-				c.Impact = certManagerImpact
+				c.Impact = thirdPartyImpact(t)
 				thirdParty = append(thirdParty, len(out))
 			}
 			out = append(out, c)

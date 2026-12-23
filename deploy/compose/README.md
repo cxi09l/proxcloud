@@ -269,9 +269,12 @@ feature off. The last lines of `install` (also with `--dry-run`) say what is on.
   managed services are on. It needs ProxCloud v0.8.0 or later, the first release with the platform
   API: `install` and `upgrade` refuse an older one with it. The API container must reach the
   platform network (the seed and the platform cluster's API address, port 6443) besides the Proxmox
-  API. On this stack the platform has no tenant block volumes (no gateway token on the compute
-  provider, with or without `--cluster-gateway`) and no database backups; the Managed services page lists both under **What this release does not do**
-  once the platform is ready.
+  API. Tenant Kubernetes clusters get block volumes through the gateway listener (`--cluster-gateway`,
+  below), so when `install` turns managed services on and no address is set, it asks for one. Without a terminal it
+  takes this host's own address, only when that is private (10/8, 172.16/12, 192.168/16) and port 8444 on it is free,
+  and says so; otherwise it prints the command and goes on without. `none` at the question, or
+  `--no-cluster-gateway`, leaves the listener off. A site that already runs managed services keeps its choice at every
+  later `install` and `upgrade`.
 
   The switch creates nothing on Proxmox. It makes the console's Managed services page work; the
   operator then saves the settings there, runs a script as root on one Proxmox node, pastes two
@@ -337,15 +340,23 @@ was down.
   the call of a cluster's load balancer controller (`PUT /lb/v1/state`), and the CSI gateway. It is
   for v0.11.0's load balancers of tenant clusters, whose controller (cluster chart 0.1.17) runs this
   API's own image: the file sets `PROXCLOUD_LB_CONTROLLER_IMAGE` to
-  `ghcr.io/mutex-solutions/proxcloud-api:<installed version>`. Block volumes stay off on this stack,
-  as no gateway token is registered. `<address>` is
+  `ghcr.io/mutex-solutions/proxcloud-api:<installed version>`. A cluster gets such a controller only
+  when the Kubernetes provider also names a load balancer (`config.cluster.loadBalancer`). The other
+  half, the CSI gateway, gives new tenant clusters block volumes once the Proxmox provider holds its
+  token, which the install of managed services makes; on a platform that runs already, press **Turn on
+  block volumes** on the provider's page ([managed-k8s.md](../../docs/managed-k8s.md#9-how-a-cluster-lands-on-proxmox)). `<address>` is
   an IPv4 address of this host that the platform cluster's nodes reach; the script refuses anything
-  else, `0.0.0.0` included. It writes `CLUSTER_GATEWAY_ADDRESS` and adds
+  else, `0.0.0.0` included, and a new address that this host does not have (when `ip` is there to ask).
+  **Docker publishes the port to everyone who can reach that address**, and a host firewall such as ufw
+  may not cover it: use an internal address, and see [managed-services.md](../../docs/managed-services.md#9-limits-on-the-compose-install)
+  for rules that admit the platform's nodes alone. It writes `CLUSTER_GATEWAY_ADDRESS` and adds
   `compose.cluster-gateway.yaml` to `COMPOSE_FILE` in `.env`: the API listens on 8444, Docker
   publishes it on `<address>:8444` and nowhere else, and on its first start the API writes an ECDSA
   key and a self-signed certificate for the address (ten years) to the volume `gateway`, which the
   clusters then trust. Keep that volume: a new certificate means a new gateway Secret for every
-  cluster. Backups of the database do not hold it; `uninstall` keeps it, `--purge` deletes it.
+  cluster. Another address later keeps that trust (the same key signs a certificate for both), but the
+  clusters made before still call the old one until their Secret is changed
+  ([managed-k8s.md](../../docs/managed-k8s.md#9-how-a-cluster-lands-on-proxmox), "When the gateway's address changes"); the script warns. Backups of the database do not hold it; `uninstall` keeps it, `--purge` deletes it.
   `--no-cluster-gateway` turns the listener off. It needs ProxCloud v0.11.0 or later (or a `dev-<sha>`
   build): an older API cannot make the certificate. Run on one lab (v0.11.0-rc.1, six switches, and
   v0.11.0-rc.2, two): on an existing install the command takes 14 to 19 s and recreates only the API container; nothing else
@@ -368,13 +379,29 @@ TEMPLATE_UPDATES_CATALOG=pinned         # exactly one catalog, never the v1 poin
 TEMPLATE_UPDATES_CATALOG_DIGEST=sha256:<64 hex>
 TEMPLATE_UPDATES_CATALOG_REGISTRY=      # v0.15.3: a mirror host serving the same repository path
                                         # (host[:port] — DNS name or IP literal; no scheme, no path, no
-                                        # credentials); default ghcr.io. An air-gapped site either copies
+                                        # credentials) with anonymous pull; a token service must be on
+                                        # the same host and port; default ghcr.io. An air-gapped site either copies
                                         # the tags with `oras copy` into the mirror and sets this, or
                                         # uploads catalog.json + manifest.json + bundle.json on the
                                         # Template updates page (verified offline; see the link above).
 ```
 
 With `proxcloud-up.sh`, an exported shell variable of the same name does not reach Compose: only `.env` decides.
+
+### Update check
+
+Once a day the API asks the ProxCloud project for the newest version, and the request lets the project count
+installations. It is on by default, and the first request leaves 24 hours after the first start at the earliest.
+[The update check](../../docs/update-check.md) names every field. To turn it off, use the switch in the operator
+console (System, Platform) or write one of these to `.env` and run `docker compose up -d api` in this directory
+(`docker compose restart api` keeps the old setting):
+
+```sh
+UPDATE_CHECK=off      # no request at all; "log" prints the request to the API's log and sends nothing
+DO_NOT_TRACK=1        # the same as off
+```
+
+An API that reaches the internet only through a proxy needs `HTTPS_PROXY` in its environment (a Compose override file).
 
 ## Operate
 
@@ -448,12 +475,24 @@ vX.Y.Z`), then:
 It takes a backup, pulls the three images at that tag, restarts what changed and waits for the API.
 A tag that cannot be pulled leaves the running install untouched.
 
+The API is away while its container is replaced: 2.5 to 3.8 seconds with nothing running, measured on one
+machine with an API built from source and this Traefik. It is longer on a slower host, and about 3 seconds longer
+with a Docker Engine before 25.0, which asks a new container for its health every 5 seconds and not every second.
+Traefik answers `502` or `404` meanwhile.
+
 **Upgrade or restart when no rebuild, image or load balancer is being made.** The API stops in order:
 5 s after it is told to stop it reports not ready, and it then waits for the requests that run, up to
 16 minutes (`stop_grace_period: 17m` in `compose.yaml`). The portal answers `502` to new requests
 meanwhile. A server create builds in a durable job: the API cancels it, waits for it to undo what it made
 (seconds), and resumes it when it is back. A rebuild, an image made from a server or a load balancer create still
 runs inside its request (up to 15 minutes), and the stop waits for it.
+
+A create is tried ten times at most: one that the stop interrupts on its last try is not resumed, and its server
+shows `ERROR`.
+
+`upgrade` warns about this before it takes the backup, and says how many servers are being created at that
+moment. One that starts later is interrupted too, and it cannot count a rebuild, an image or a load balancer that
+is being made. It does not ask or wait: Ctrl-C during the backup or the pull leaves the running release as it is.
 
 To go back to the previous release, restore the backup the upgrade took, with its own `.env`:
 
@@ -541,6 +580,7 @@ Written by the script; change them by re-running `install` with flags.
 | `JOBS_SCHEDULER_ENABLED` | `true` or `false`: the job scheduler (`--scheduler`, `--no-scheduler`) |
 | `PLATFORM_ENABLED` | `true` or `false`: managed services (`--managed-services`, `--no-managed-services`) |
 | `TEMPLATE_UPDATES_CATALOG`, `TEMPLATE_UPDATES_CATALOG_DIGEST`, `TEMPLATE_UPDATES_CATALOG_REGISTRY` | Optional, written by hand: the [VM catalog mode](#vm-catalog-mode) (`follow` when absent), the pin of `pinned`, and the v0.15.3 catalog mirror host (empty = `ghcr.io`) |
+| `UPDATE_CHECK`, `DO_NOT_TRACK` | Optional, written by hand: the [update check](#update-check) (`on` when absent) |
 | `CLUSTER_GATEWAY_ADDRESS` | The address of the gateway listener (`--cluster-gateway`); absent when it is off |
 | `COMPOSE_FILE` | `compose.yaml`, plus `compose.cluster-gateway.yaml` with the gateway listener |
 | `PORTAL_CERT_SHA256` | TLS mode `internal`: the fingerprint of Traefik's certificate. Derived; a new value recreates Traefik |

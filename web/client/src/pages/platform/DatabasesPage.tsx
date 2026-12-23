@@ -44,7 +44,7 @@ import { Switch } from "@/components/ui/switch"
 import { apiFetch, type CloudScope } from "@/lib/api"
 import { timeAgo } from "@/lib/format"
 import { DatabaseBackups } from "./DatabaseBackups"
-import { backupLocation } from "./backupPolicy"
+import { backupLocation, closesConnections } from "./backupPolicy"
 import { useLocations, useProjectId, useProjectServices } from "@/lib/hooks"
 import type { CloudResource, DatabaseEngineOffer, DatabaseLimits, Location, ProjectService } from "@/lib/types"
 
@@ -100,6 +100,13 @@ const SIZE_PRESETS = [
   { key: "M", label: "Medium", cpu: 2, memoryGiB: 8 },
   { key: "L", label: "Large", cpu: 4, memoryGiB: 16 },
 ] as const
+
+const ALLOWED_CIDRS_HELP =
+  "Restricts which source addresses may reach the endpoint. Empty = no restriction. With Outbound internet " +
+  "access (SNAT) enabled on your network, the connection may be translated. Your operator may also " +
+  "translate it elsewhere. When that happens, the database sees the translated address, not your server's " +
+  "own. Ask your operator which addresses reach the database and allow each translated IPv4 address as a " +
+  "/32. Other customers may share those addresses, so keep the database password secret."
 
 function database(r: CloudResource): Db {
   return (r.data?.database as Db) ?? {}
@@ -647,7 +654,8 @@ function DatabaseFormDialog({
   const [engineSel, setEngineSel] = useState("")
   const engine = restoring ? restoreSource?.engine ?? "" : engineKeys.includes(engineSel) ? engineSel : engineKeys[0] ?? ""
   const offer = engines[engine] ?? {}
-  const versions = Array.isArray(offer.versions) ? offer.versions.filter(Boolean) : []
+  // A restore keeps its source's version, also one that no new database can have.
+  const versions = Array.isArray(offer.versions) ? [...offer.versions.filter(Boolean), ...(restoring ? offer.retiredVersions ?? [] : [])] : []
   const [versionSel, setVersionSel] = useState("")
   const preferredVersion = restoring ? restoreSource?.version : versionSel
   const version = preferredVersion && versions.includes(preferredVersion)
@@ -927,13 +935,14 @@ function DatabaseFormDialog({
               {needsBackupPick && (sourceBackups.isError || (initialRestore?.backupName && sourceBackups.isSuccess && !namedBackupOK && !sourceBackups.isFetching)) && (
                 <p role="alert" className="text-sm text-destructive">Could not confirm a completed backup for this database.</p>
               )}
-              {restoreSource ? (
+              {restoreSource && !needsBackupPick ? (
                 <div className="grid gap-1">
                   <Label htmlFor="rs-time" className="text-xs">Recover to (optional)</Label>
                   <Input id="rs-time" type="datetime-local" value={restoreTime} onChange={(e) => setRestoreTime(e.target.value)} />
                   <p className="text-xs text-muted-foreground">
-                    Leave empty to recover everything the archive holds — the backup plus every
-                    change made after it. Set a time only to deliberately go back to that instant.
+                    {engine === "mariadb"
+                      ? "Leave empty to restore the newest backup. Set a time to restore the last backup taken before it. Changes made after that backup are not included."
+                      : "Leave empty to recover everything the archive holds — the backup plus every change made after it. Set a time only to deliberately go back to that instant."}
                   </p>
                 </div>
               ) : null}
@@ -1089,9 +1098,7 @@ function DatabaseFormDialog({
               placeholder="192.0.2.0/24, 198.51.100.7/32"
             />
             <p className="text-xs text-muted-foreground">
-              Restricts which source addresses may reach the endpoint. Empty = no restriction. A server on a network
-              with outbound internet access (SNAT) arrives with an address of the operator's hosts, not its own: ask your operator
-              which addresses to allow. Such an address is shared with other customers, so keep the password secret.
+              {ALLOWED_CIDRS_HELP}
             </p>
           </div>
         </fieldset>
@@ -1273,6 +1280,9 @@ function DatabaseDetail({
             <Card>
               <CardHeader><CardTitle className="text-base">Details</CardTitle></CardHeader>
               <CardContent>
+                {typeof d.notice === "string" && d.notice && (
+                  <p role="note" className="mb-4 text-sm text-warning-text">{d.notice}</p>
+                )}
                 <dl className="grid gap-x-8 gap-y-3 text-sm sm:grid-cols-2">
                   <DbRow k="Instances" v={String(d.replicas ?? 1)} />
                   <DbRow k="Compute" v={computeOf(d) || "\u2014"} />
@@ -1681,8 +1691,9 @@ function DatabaseDetail({
           <DialogHeader>
             <DialogTitle>Restart database</DialogTitle>
             <DialogDescription>
-              Restarts “{name}”. Connections are dropped; with a single replica the database is
-              briefly unavailable.
+              Restarts “{name}”. {engine === "mariadb"
+                ? "Connections are dropped; with a single replica the database is briefly unavailable."
+                : `${closesConnections(d.shutdown_wait_seconds)} With a single replica the database is usually back about half a minute after that. Your application must reconnect.`}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -1778,9 +1789,18 @@ function ConnectionInfoCard({ info, onClose }: { info: ConnectionInfo; onClose: 
         </div>
       ) : null}
       {info.uri ? (
-        <Button variant="outline" size="sm" className="justify-start" onClick={() => void copyText(info.uri ?? "")}>
-          <Check className="size-4" /> Copy connection URI
-        </Button>
+        <>
+          <Button variant="outline" size="sm" className="justify-start" onClick={() => void copyText(info.uri ?? "")}>
+            <Check className="size-4" /> Copy connection URI
+          </Button>
+          {info.engine === "postgresql" && (
+            <p className="text-xs text-muted-foreground">
+              PostgreSQL supports TLS; psql and common Go and Python drivers negotiate it by default with this URI.
+              With Node.js <code>pg</code>, set <code>{"ssl: { rejectUnauthorized: false }"}</code> to encrypt the
+              connection without verifying the server.
+            </p>
+          )}
+        </>
       ) : null}
     </div>
   )
@@ -2019,7 +2039,7 @@ function CidrsDialog({
         <DialogHeader>
           <DialogTitle>Allowed CIDRs</DialogTitle>
           <DialogDescription>
-            Source ranges allowed to reach the endpoint, comma-separated. Empty = no restriction.
+            Enter comma-separated CIDRs. {ALLOWED_CIDRS_HELP}
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-2 py-2">

@@ -84,6 +84,14 @@ type RenderCluster struct {
 	// Roll orders the replacement of the machines on an upgrade that changes the Kubernetes version or the node image.
 	// nil: every machine at the BOM's version and at Templates, as on every other run.
 	Roll *Roll
+	// Autoscaler: the cluster has, or once had, a group that autoscales, so the chart renders its autoscaler. Paused
+	// stops it (a roll); HoldKamaji keeps it from removing machines (Installation.holdKamaji). Autoscaled are the groups
+	// that autoscale or once did (Installation.autoscaledOnce).
+	Autoscaler, Paused, HoldKamaji bool
+	Autoscaled                     []string
+	// EveryAnnounces: no run has named the machines that answer for the load balancer addresses yet
+	// (Installation.everyAnnounces), so none is named and every machine goes on answering.
+	EveryAnnounces bool
 }
 
 // Roll is one step of a roll. The units up to Step (rollOrder; 1 is the control plane) render at the BOM's Kubernetes
@@ -124,11 +132,12 @@ type RenderMachine struct {
 	Cores, MemoryMiB, DiskGiB int
 }
 
-// RenderNodeGroup is one node group: Count machines split across Nodes in order, as the chart splits machineCount.
+// RenderNodeGroup is one node group: Count machines split across Nodes in order, as the chart splits machineCount. With
+// Max above 0 the group autoscales between Count and Max.
 type RenderNodeGroup struct {
 	Name                      string
 	Nodes                     []string
-	Count                     int
+	Count, Max                int
 	Cores, MemoryMiB, DiskGiB int
 }
 
@@ -150,7 +159,9 @@ const (
 	// ManagedBy marks every object the renderers write.
 	ManagedBy     = "proxcloud-platform"
 	argoNamespace = "argocd"
-	argoServer    = "argocd-server" // the Service of chart argo-cd under release name argocd
+	// platformComponent is the BOM's component on the platform cluster that renders MetalLB's address pool.
+	platformComponent = "platform"
+	argoServer        = "argocd-server" // the Service of chart argo-cd under release name argocd
 	// argoAddressAnnotation asks MetalLB for one address of its pool; a Service that asks for a taken one stays pending.
 	argoAddressAnnotation = "metallb.io/loadBalancerIPs"
 	argoProject           = "proxcloud-platform"
@@ -206,6 +217,61 @@ func ClusterChartVersion(b *BOM) string {
 		}
 	}
 	return ""
+}
+
+// announcersChart is the first platform chart that takes the machines which answer for the load balancer addresses.
+const announcersChart = "0.1.5"
+
+// speakerGroups are the node groups whose machines run a MetalLB speaker, in the order announcers names them. None runs on
+// a sandbox machine, whose taint it does not tolerate, and a control plane machine answers for nothing (kubeadm's label
+// node.kubernetes.io/exclude-from-external-load-balancers).
+var speakerGroups = []string{GroupSystem, GroupDBaaS, groupKamaji}
+
+// announcers are the node groups whose machines answer for the load balancer addresses of the platform cluster (MetalLB,
+// layer 2): system, where the pods of every Service with externalTrafficPolicy Local run (the S3 gateway, sandbox-proxy).
+// A MetalLB speaker that starts answers for every address until it has found the others, so a machine that joins a
+// group named here disturbs them all (#1202), and a group that autoscales is never added. With one system machine the
+// other groups of a fixed size are: an address needs a second machine to go to. A group of sandboxes never is.
+// nil under a platform chart that cannot name them: every machine answers.
+func announcers(b *BOM, groups []RenderNodeGroup) []string {
+	if !slices.ContainsFunc(b.Components, func(c Component) bool {
+		return c.Cluster == ClusterWorkload && c.Name == platformComponent && versionAtLeast(c.Chart.Version, announcersChart)
+	}) {
+		return nil
+	}
+	out := []string{GroupSystem}
+	if slices.ContainsFunc(groups, func(g RenderNodeGroup) bool { return g.Name == GroupSystem && g.Count >= 2 }) {
+		return out
+	}
+	for _, g := range groups {
+		if g.Name != GroupSystem && g.Name != SandboxGroup && g.Max == 0 {
+			out = append(out, g.Name)
+		}
+	}
+	slices.Sort(out[1:]) // the order of the settings changes nothing
+	return out
+}
+
+// announcerSelectors is the platform chart's value platform.metallb.nodeSelectors for groups, and namedAnnouncers reads
+// the groups back from an Application that carries it (nil: it names none).
+func announcerSelectors(groups []string) []any {
+	return []any{map[string]any{"matchExpressions": []any{map[string]any{"key": GroupLabel, "operator": "In", "values": anyList(groups)}}}}
+}
+
+func namedAnnouncers(app map[string]any) (groups []string) {
+	selectors, _ := dig(app, "spec", "source", "helm", "valuesObject", "platform", "metallb", "nodeSelectors").([]any)
+	for _, s := range selectors {
+		exprs, _ := dig(s, "matchExpressions").([]any)
+		for _, e := range exprs {
+			values, _ := dig(e, "values").([]any)
+			for _, v := range values {
+				if name, ok := v.(string); ok {
+					groups = append(groups, name)
+				}
+			}
+		}
+	}
+	return groups
 }
 
 // ClusterValues are the proxmox-kamaji-cluster values of the workload cluster: controlPlane.kind kubeadm, its control
@@ -274,6 +340,7 @@ func ClusterValues(b *BOM, in RenderInput) (map[string]any, error) {
 			"machineCores": g.Cores, "machineMemoryMiB": g.MemoryMiB, "machineRootVolume": map[string]any{"diskSize": g.DiskGiB},
 			"machineTags": machineTags(in.ID), "machineLabels": map[string]any{GroupLabel: g.Name},
 		}
+		autoscaleValues(g, ng)
 		if g.Name == SandboxGroup && in.Sandbox != nil {
 			if err := sandboxGroupValues(b, in, ng); err != nil {
 				return nil, err
@@ -323,7 +390,7 @@ func ClusterValues(b *BOM, in RenderInput) (map[string]any, error) {
 		}
 		kubeadm["replicas"] = n
 	}
-	return map[string]any{
+	out := map[string]any{
 		"kubernetesVersion":          version,
 		"cloudCredentialsSecretName": PVECredentialsSecretName,
 		// The installer's services cluster ranges (services-cluster.yml.j2).
@@ -334,7 +401,15 @@ func ClusterValues(b *BOM, in RenderInput) (map[string]any, error) {
 			"network": network,
 		},
 		"nodeGroups": groups,
-	}, nil
+	}
+	// As the tag: a platform that never autoscaled a group renders as before.
+	if in.Cluster.Autoscaler {
+		if v := ClusterChartVersion(b); !kamaji.ChartHasAutoscale(v) {
+			return nil, fmt.Errorf("platform: the BOM of release %s names cluster chart %s, which has no node autoscaler: it needs chart %s or newer", b.Release, v, kamaji.AutoscaleChartVersion)
+		}
+		out["autoscaler"] = platformAutoscaler(in)
+	}
+	return out, nil
 }
 
 // SeedArgoCD is the seed's ArgoCD: the one component outside an Application, a k3s HelmChart the run creates through
@@ -416,7 +491,7 @@ var nonLabel = regexp.MustCompile(`[^a-z0-9]+`)
 
 // Applications are the seed ArgoCD's Applications, one per BOM component installed as one, in BOM order. Each carries
 // the BOM's values with the run's on top; a key both set differently is an error. Syncs are automated and self-heal;
-// a stateful component is never pruned, and no Application has the resources finalizer, so deleting one deletes
+// a stateful component and the Kamaji CRDs are never pruned, and no Application has the resources finalizer, so deleting one deletes
 // nothing it made. Every Application retries a failed sync: the clusterctl Sync hooks of capi and capi-tenant can fail
 // on a young API server, and a hook's outcome shows in neither sync nor health (the run reads the inventory).
 func Applications(b *BOM, in RenderInput) ([]map[string]any, error) {
@@ -454,7 +529,7 @@ func renderApplication(b *BOM, in RenderInput, c Component, p part, ownsMetadata
 	}
 	server := destination(c.Cluster, in)
 	sync := map[string]any{
-		"automated": map[string]any{"prune": !c.Stateful, "selfHeal": true},
+		"automated": map[string]any{"prune": !c.Stateful && !p.noPrune, "selfHeal": true},
 		// CreateNamespace: capi-tenant syncs into proxcloud-system before the platform component creates it.
 		"syncOptions": []any{"CreateNamespace=true", "ServerSideApply=true"},
 		"retry":       map[string]any{"limit": 10, "backoff": map[string]any{"duration": "30s", "factor": 2, "maxDuration": "5m"}},
@@ -510,13 +585,15 @@ func labels(b *BOM, in RenderInput, component string) map[string]any {
 
 // part is what the run adds to a component: values on top of the BOM's, the group a namespace-wide placement pins
 // ("" = none: the namespace exists already, another chart owns it, or a DaemonSet in it runs on every group),
-// ignoreDifferences, and skipCRDs for a chart whose crds/ directory another component renders (ArgoCD renders crds/
-// unless told not to, and two Applications that own one CRD take it from each other at every self-heal).
+// ignoreDifferences, skipCRDs for a chart whose crds/ directory another component renders (ArgoCD renders crds/
+// unless told not to, and two Applications that own one CRD take it from each other at every self-heal), and noPrune
+// for a chart that holds nothing but CRDs (deleting a CRD deletes every object of its kind).
 type part struct {
 	values   map[string]any
 	pin      string
 	ignore   []any
 	skipCRDs bool
+	noPrune  bool
 }
 
 // componentPart holds what each chart needs from a site, after services-platform.sh (installer stage 50). A component
@@ -574,6 +651,14 @@ func componentPart(b *BOM, c Component, in RenderInput) (part, error) {
 		return part{values: v, pin: group}, nil
 	case "workload/cnpg", "workload/barman-cloud":
 		return part{pin: group}, nil
+	case "workload/mariadb-operator":
+		// The controller and its webhook; the webhook's certificate is cert-manager's, which leaves out a third Deployment
+		// (the chart's own cert-controller). The chart renders its CRDs itself, so a later version moves them too.
+		v := placementValues(group)
+		v["crds"] = map[string]any{"enabled": true}
+		v["webhook"] = placementValues(group)
+		v["webhook"].(map[string]any)["cert"] = map[string]any{"certManager": map[string]any{"enabled": true}}
+		return part{values: v, pin: group}, nil
 	case "workload/proxmox-csi":
 		node := map[string]any{"tolerations": []any{map[string]any{"operator": "Exists"}}}
 		// The node plugin tolerates every taint. A sandbox machine takes no volume and its pods are tenant code's
@@ -604,12 +689,24 @@ func componentPart(b *BOM, c Component, in RenderInput) (part, error) {
 	case "workload/capi-tenant":
 		return part{values: clusterctlValues(b, b.CAPI.Workload, onGroup)}, nil
 	case "workload/kamaji-crds":
-		return part{pin: group}, nil
+		// A pruned TenantControlPlane CRD would delete every tenant's control plane. noPrune and not the BOM's stateful:
+		// an upgrade refuses a component whose stateful changed, and every kept BOM has it false.
+		return part{pin: group, noPrune: true}, nil
 	case "workload/kamaji-etcd":
 		// The StatefulSet and the setup and teardown hook Jobs: kamaji-crds, which owns the namespace's metadata, syncs in
 		// the same wave and may create kamaji-system after them.
 		v := placementValues(group)
-		v["replicas"], v["datastore"], v["jobs"] = 1, map[string]any{"enabled": true, "name": defaultDatastore}, placementValues(group)
+		datastore := map[string]any{"enabled": true, "name": defaultDatastore}
+		if dig(c.Values, "datastore", "defragmentation") != nil {
+			// Kamaji's CronJob makes these pods, and the chart's jobs values do not place them.
+			datastore["defragmentation"] = placementValues(group)
+		}
+		v["replicas"], v["datastore"], v["jobs"] = 1, datastore, placementValues(group)
+		// Its one member keeps its machine from an autoscaler. Written whether one runs or not, so that turning it on
+		// restarts nothing, and from this chart on, whose move replaces the pod anyway: an apply of an older release does not.
+		if versionAtLeast(c.Chart.Version, "0.19.0") {
+			v["podAnnotations"] = map[string]any{safeToEvict: "false"}
+		}
 		return part{values: v, pin: group}, nil
 	case "workload/kamaji":
 		v := placementValues(group)
@@ -628,10 +725,14 @@ func componentPart(b *BOM, c Component, in RenderInput) (part, error) {
 		}
 		v, err := gatewayChartValues(b, c, in)
 		return part{values: v}, err
-	case "workload/platform":
+	case "workload/" + platformComponent:
+		metallb := map[string]any{"addresses": []any{in.Cluster.MetalLBRange}}
+		// Never sent to a chart that would drop it without a word.
+		if groups := announcers(b, in.Cluster.NodeGroups); groups != nil && !in.Cluster.EveryAnnounces {
+			metallb["nodeSelectors"] = announcerSelectors(groups)
+		}
 		return part{
-			values: map[string]any{"platform": map[string]any{"enabled": true, "chartRepository": b.TenantCharts.Kubernetes.Repo,
-				"metallb": map[string]any{"addresses": []any{in.Cluster.MetalLBRange}}}},
+			values: map[string]any{"platform": map[string]any{"enabled": true, "chartRepository": b.TenantCharts.Kubernetes.Repo, "metallb": metallb}},
 			// The token controller fills these in.
 			ignore: []any{map[string]any{"kind": "Secret", "name": "proxcloud-token", "namespace": "proxcloud-system",
 				"jsonPointers": []any{"/data", "/metadata/annotations/kubernetes.io~1service-account.uid"}}},
@@ -776,16 +877,22 @@ func ProviderBodies(b *BOM, in RenderInput, kubeconfig string) (kubernetes, data
 	if in.NodeImageLine != "" {
 		versions[b.Kubernetes.Version] = in.NodeImageLine
 	}
+	cluster := map[string]any{
+		"dataStoreName": defaultDatastore, "versions": versions, "rootVolumeGiB": 30,
+		"workerMtu": in.WorkerMTU, "rwxGiB": 0, "pveApiUrl": in.PVEAPIURL,
+	}
+	// Whether a new cluster's control plane states the memory it needs: only for a kamaji group that autoscales. false
+	// once it does no more, so that the row does not keep the answer of the run before.
+	if slices.Contains(in.Cluster.Autoscaled, groupKamaji) {
+		cluster["controlPlaneRequests"] = slices.ContainsFunc(in.Cluster.NodeGroups, func(g RenderNodeGroup) bool { return g.Name == groupKamaji && g.Max > 0 })
+	}
 	kubernetes = map[string]any{
 		"name": in.Name + " Kubernetes", "type": "CLOUD", "status": "PUBLIC",
 		"config": map[string]any{
 			"provider": "kamaji", "region": in.Region, "regions": regions,
-			"services": map[string]any{"kubernetes": map[string]any{in.Region: true}},
-			"argocd":   argo("proxcloud-k8s", b.TenantCharts.Kubernetes),
-			"cluster": map[string]any{
-				"dataStoreName": defaultDatastore, "versions": versions, "rootVolumeGiB": 30,
-				"workerMtu": in.WorkerMTU, "rwxGiB": 0, "pveApiUrl": in.PVEAPIURL,
-			},
+			"services":               map[string]any{"kubernetes": map[string]any{in.Region: true}},
+			"argocd":                 argo("proxcloud-k8s", b.TenantCharts.Kubernetes),
+			"cluster":                cluster,
 			"namespacePlacement":     placementValues("kamaji"),
 			"attachToNewProjects":    false,
 			"platformInstallationId": in.ID,

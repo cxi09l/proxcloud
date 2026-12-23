@@ -245,8 +245,8 @@ The cloud read routes of a project (`POST /project/{id}/resource`,
 `cost-info`, `quota-usage`, `resources/counts`, `resource/count`, `resource-types`,
 `gpu-capacity`, `instance-metadata-options`) require `project:cloud_resource:read`, not
 membership alone; `MEMBER`, `ADMIN`, `OWNER` and a project `OWNER` all hold it. In
-`cost-info` the balance, credits and bill-derived costs need `billing_profile:read` and
-read zero without it; `dueAmount` is omitted. In search, bills need
+`cost-info` the balance, credits, amounts owed and bill-derived costs need `billing_profile:read`
+and are left out without it, never sent as zero. In search, bills need
 `billing_profile:read_invoices`. The member list of a project needs
 `project:cloud_resource:read` or `project:manage_members`.
 Redeeming a promotion code needs `billing_profile:update` on the profile's organization.
@@ -273,8 +273,8 @@ open it by its id. The bills cover the projects of both organizations. An organi
 wants members without those reads gives them a custom role without the `billing_profile:*`
 patterns: the organization's billing routes that read a profile's bills, transactions, cards,
 credits or savings then refuse them (`403`), and the profile list (`GET /billing-profile`)
-answers empty. Project `cost-info` returns zeros for balance, credits and costs and omits
-`dueAmount`; search returns no bill. Four reads stay open under such a role. The read of one profile
+answers empty. Project `cost-info` leaves out the balance, credits, amounts owed and costs;
+search returns no bill. Four reads stay open under such a role. The read of one profile
 (`GET /billing-profile/{billingProfileId}`) asks only that the caller is a member of the
 organization that owns the profile, so it answers the profile's summary with its balance and
 credits to every member of the organization, whatever their role. The project's billing summary
@@ -487,6 +487,7 @@ vary by auth), but no credential is required.
 | Path | Why |
 |------|-----|
 | `/error` | Error rendering |
+| `/livez` | Liveness target of the API port (`cmd/api/main.go`); static `ok` |
 | `/api/v1/platform-configuration/default` | Bootstrap config for the login page |
 | `/.well-known/oauth-protected-resource` | RFC 9728 resource metadata for MCP |
 | `/.well-known/oauth-protected-resource/mcp` | The same document, at the RFC 9728 form with the resource's path |
@@ -497,7 +498,7 @@ vary by auth), but no credential is required.
 
 | Prefix | Why |
 |--------|-----|
-| `/openapi.json` | OpenAPI stub (no paths); liveness target |
+| `/openapi.json` | OpenAPI 3.1 document of the customer API |
 | `/mcp` | MCP endpoint (the MCP handler runs its own dual-scheme gate) |
 | `/api/v1/auth/` | Login / auth callbacks (owned by the IdP flow, not bearer-protected) |
 | `/api/v1/download/` | Signed download links (the token in the URL is the auth) |

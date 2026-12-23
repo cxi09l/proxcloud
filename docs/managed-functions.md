@@ -13,8 +13,8 @@ an upgrade from 0.12.0 or 0.13.0-rc.1 moves the chart and builds nothing of func
 **Functions** (`spec.sandbox.functions.enabled`), and the apply builds the function side
 ([managed-services.md](managed-services.md#functions-on-the-sandbox-machines)); the sandbox provider's functions
 block is switched on through [its gate](#switching-functions-on), one row of which asks for a `sandbox-proxy` that
-reports to this portal with the provider's function wake token. Until the third step the routes below answer `403`
-to everything but a read and a delete, and there is nothing to read. What this release does not offer is listed
+reports to this portal with the provider's function wake token. While the provider does not offer functions,
+reads and deletes still work on existing records, and other routes answer `403`. What this release does not offer is listed
 under [What is not built yet](#what-is-not-built-yet). Beside the lab drills, every statement about the cluster
 is tested against an in-memory one (`internal/platform/project/cloud_function_*_integration_test.go`), every
 statement about records against a real PostgreSQL. Scaling on load has never run on a cluster anywhere.
@@ -39,8 +39,8 @@ refuse them while the portal's certificate at `portalURL` does not verify with t
   registry, for a tag and for a digest.
 - **Not offered**, and refused by name with `400` rather than taken and ignored: a GPU (`gpu`), a build from a
   repository (`source`), a hostname of its own (`domains`). Their routes do not exist. A public endpoint
-  (`exposure: public`, `publicRateLimit`) is not offered yet: it is refused the same way while the provider's
-  public block is off, its default, which this release does not change ([Public endpoints](#public-endpoints)).
+  (`exposure: public`, `publicRateLimit`) is refused the same way while the provider's public block is off by
+  default or does not name the project ([Public endpoints](#public-endpoints)).
   Any other top-level key a create, an update or a rollback does
   not take is refused too (`400` "`<key>`: unknown field"; a key that is no short identifier is not repeated). Keys
   are matched in their exact letter case: `hostname` and `repository` are refused, and so are `Port` and `Image`. A
@@ -109,10 +109,10 @@ This is the request path as it is built in `sandbox-proxy` (its function mode, o
   function's pods, for Cilium allows add up. So it is taken only when the portal reads that allow by name on that
   cluster and the API server answers `404`; otherwise it is refused with the reason: `400` where the allow is there
   and where the portal may not read it (`403`); `503` where the read fails, takes more than 10 seconds or answers
-  anything but that policy or a `404`. Nothing is taken from a chart version. An allow list is not offered yet: no
-  chart grants that read, so every allow list is refused. The portal's identity is to get it, and the function role
-  the policy verbs, with sandbox chart 0.3.0. Until then `denyOut` rules are taken only on a cluster of the
-  provider's own; after it, an allow list where the site runs it with the site-wide allow off. A rollback whose rules let the function reach more than
+  anything but that policy or a `404`. The portal checks the policy and its permissions at runtime. The managed
+  sandbox chart pinned by the platform BOM does not grant that read or permission to write function network
+  policies, so both `allowInternet: false` and `denyOut` are refused on that deployment. A rollback whose rules
+  let the function reach more than
   its current ones says so in its answer (`warning`), and every change of the rules is audited as `SET_NETWORK` with
   the rules, and `widened: true` when they let out more than before. Whether they do is read from the CIDRs and names
   alone: a name may resolve anywhere, so where that cannot be shown the rules count as widened.
@@ -197,12 +197,11 @@ menu entry and the routes hide together.
 
 ## Public endpoints
 
-**State: not offered yet (dark, off by default).** The portal's side and the proxy's public mode are built, but the
-chart objects that run the public `sandbox-proxy` and the platform settings that give it an address, a zone and a
-certificate are not in this release, and no console form switches the offer on. The provider's block below is off by
-default and stays off in this release: every request for a public endpoint answers `400` "not offered". Where an
-operator switched the block on through the API, a function made public carries the mark below and is served on no
-public address. What follows describes the built parts, for the release that offers them.
+**State: unavailable on the managed sandbox chart pinned by the platform BOM.** The portal's side and the proxy's
+public mode are built, but the managed chart does not deploy the public `sandbox-proxy`, and the platform does not
+configure its address, zone or certificate. The provider's public block is off by default. The API refuses requests
+for public exposure with `400` unless the block is enabled and names the project. Enabling the block through the
+API can mark a function public, but does not deploy a public address that serves it.
 
 A function is served on the location's public address, from the internet, at `https://<name>-<6 hex>.<public
 zone>` (the label of its internal host under the public zone), only while two switches both hold:
@@ -439,8 +438,9 @@ always taken as that.
 
 ## The jobs that keep record, row and cluster equal
 
-Both run on the job scheduler ([jobs-scheduling.md](jobs-scheduling.md)), under a lock, once across the API
-replicas. Run twice on the same state, the second run changes nothing.
+They run on the job scheduler ([jobs-scheduling.md](jobs-scheduling.md)), under a lock, once across the API
+replicas. Run twice on the same state, the second run changes nothing. A third job, `functionFollow`, serves
+[functions that follow a tag](#functions-that-follow-a-tag).
 
 **`functionReaper`**, every 15 seconds. Beside the idle rule it stops every function of a provider that no longer
 offers functions and of a project that cannot be billed, and raises a function below its floor.
@@ -479,12 +479,47 @@ offers functions and of a project that cannot be billed, and raises a function b
 - forgets `sandbox-proxy` replicas not heard from for 90 seconds;
 - stamps the provider's meter heartbeat after each good list of its Deployments, and not otherwise.
 
+### Functions that follow a tag
+
+**State: not offered yet.** The job runs, but no route takes the choice (a `PATCH` with `imageFollow` answers
+`400`), so no function follows a tag and a run is one query to the database: no registry is asked.
+
+**`functionFollow`**, every 30 seconds, reads the tag of each function that follows one. When the tag points at
+another digest than the one deployed, the function is rolled out to `<repository>@<digest>` as a normal deployment:
+the old one serves until the new one is ready, and a function at zero instances is warmed with one.
+
+- **Where it connects.** To `registry-1.docker.io` and `auth.docker.io`, `ghcr.io`, and `quay.io`, over HTTPS on port
+  443, from the API replicas, directly: `HTTPS_PROXY` is not used. Nothing else: a redirect is not followed and the
+  token server a registry names in a challenge is not asked. An image on any other host is not followed.
+- **Without credentials.** Tags are read with the anonymous token anybody gets, so only public images can be
+  followed. A function with `registryAuth` never is, and its password is not used for it.
+- **The digest is the tag's own.** For a multi-platform image that is the index, and each machine pulls its platform
+  from it. The digest the instances report is the platform's; it is not compared with once the function is deployed
+  by digest.
+- **A read that fails changes nothing**: a registry that is down, a tag that is gone, an answer that is too slow (10
+  seconds), too large or not an image manifest. The next run reads again.
+- **Bounds.** A run looks at 100 functions and reads 20 images per registry, for 20 seconds, and the next run goes on
+  where it stopped. An image that several functions follow is read once. A registry that answers `429` or `5xx`, or
+  does not answer, is left alone for a minute, doubling up to 30 minutes until it answers a read again, or for as long
+  as its `Retry-After` says (an hour at most). The other registries are not held up by it.
+- **How often a function is deployed.** Not within 5 minutes of its newest deployment, whoever made that. An image
+  whose rollout fails is tried again after 10, 20 and 40 minutes, then no more, until the tag moves or the function
+  is deployed otherwise.
+- A successful rollback pauses following, so the tag does not undo it.
+
 ### A start that never serves
 
 A wake, a resume or a first deployment starts an instance and a running interval. Whether it serves is not
 known then: the machines may have no room, the namespace's quota or admission may refuse the pod, the image may
 not pull, the container may keep exiting. A held request counts as activity, so the idle rule alone would keep
 such a function "running" for as long as its callers retry.
+
+Where the sandbox machines of a managed platform autoscale, instances that find no room make the autoscaler ask for a
+machine more within seconds, below the group's maximum. That machine takes instances only after 25 to 45 minutes. Until
+then the rules below hold as they are: an instance that is not placed is taken off the bill after about a minute, and the
+load asks for it again after the hold. When a machine is no longer needed its instances are stopped and started on
+another one, so a function with one instance is away for a moment; the proxy holds the requests. Nothing of this was
+run on a lab yet.
 
 - The record carries `readyAt` per running interval: stamped when a rollout finishes with instances running,
   and by the deploy sync when it sees a ready instance. A start removes it.
@@ -642,12 +677,11 @@ token and ends the functions before it deletes a cluster, and the operator's for
   and only a platform run stores a function wake token, so the gate's `function-proxy` row never holds there.
 - **Builds from source, hostnames of the tenant's own and GPUs**: refused by the API as not offered
   ([The API](#the-api)).
-- **Public endpoints**: not offered yet. The portal's side and the proxy's public mode are built and off by default
-  ([Public endpoints](#public-endpoints)); the chart objects that run the public `sandbox-proxy`, the address, the
-  zone, the certificate and the console's forms are not.
-- **An allow list of a function's outbound rules** (`allowInternet: false`): not offered yet. The portal's side is
-  built; no chart lets the portal read the site-wide internet allow for functions, so every allow list is refused
-  with the reason until sandbox chart 0.3.0 ([Who can call a function](#who-can-call-a-function-and-what-it-gets)).
+- **Public endpoints**: the pinned managed sandbox chart does not deploy the public proxy
+  ([Public endpoints](#public-endpoints)).
+- **Outbound rules that restrict egress** (`allowInternet: false` or `denyOut`): the pinned managed sandbox chart
+  does not grant the portal the policy read for allow-list mode or permission to write function policies
+  ([Who can call a function](#who-can-call-a-function-and-what-it-gets)).
 
 Known limits of what is built (the two stops below were measured on a lab, the others were not):
 

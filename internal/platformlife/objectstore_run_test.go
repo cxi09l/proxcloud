@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/mutex-solutions/proxcloud/internal/cloud/client"
+	"github.com/mutex-solutions/proxcloud/internal/cloud/dbaas"
 	"github.com/mutex-solutions/proxcloud/internal/cloud/kamajik8s"
 	"github.com/mutex-solutions/proxcloud/internal/cloud/pve"
 	"github.com/mutex-solutions/proxcloud/internal/platform/externalservice"
@@ -548,17 +549,17 @@ func TestStoreGateNeedsBOMComponents(t *testing.T) {
 	if !off.ObjectStoreBlocked() {
 		t.Fatal("records without the enabled pair must block")
 	}
-	// PreserveObjectStore: with the components shipped, an absent block may be turned on; changing a pair or turning
+	// PreserveObjectStore: with the components shipped, an absent block may be turned on; changing a built pair or turning
 	// it off still needs the deleteData approval.
 	overrideCurrent(t, Embedded{SHA256: "shipped", BOM: embedded(t)})
 	s := Spec{ObjectStore: storeRunInstallation(t).Spec.ObjectStore.clone()}
-	if err := s.PreserveObjectStore(&Spec{}, false); err != nil {
+	if err := s.PreserveObjectStore(&Spec{}, nil, false); err != nil {
 		t.Fatalf("enabling over an absent block: %v", err)
 	}
 	changed := *storeRunInstallation(t).Spec.ObjectStore
 	changed.TenantSizeGiB = 101
 	req := Spec{ObjectStore: &changed}
-	if err := req.PreserveObjectStore(&Spec{ObjectStore: storeRunInstallation(t).Spec.ObjectStore.clone()}, false); err != ErrObjectStorePreserved {
+	if err := req.PreserveObjectStore(&Spec{ObjectStore: storeRunInstallation(t).Spec.ObjectStore.clone()}, built, false); !errors.Is(err, ErrObjectStorePreserved) {
 		t.Fatalf("enabled pair changed: %v", err)
 	}
 }
@@ -631,6 +632,15 @@ func TestObjectStoreChecks(t *testing.T) {
 	}
 }
 
+func stdStorageClass(resourceVersion string) map[string]any {
+	return map[string]any{
+		"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass",
+		"metadata":    map[string]any{"name": "std", "uid": "33333333-3333-4333-8333-333333333333", "resourceVersion": resourceVersion},
+		"provisioner": csiDriver, "volumeBindingMode": "WaitForFirstConsumer", "reclaimPolicy": "Delete", "allowVolumeExpansion": true,
+		"parameters": map[string]any{"storage": "local-lvm", "csi.storage.k8s.io/fstype": "ext4"},
+	}
+}
+
 // The stores' Secrets, fence and bootstrap at the workload-machinery level: generated root credentials are sealed
 // in Secrets, written as Kubernetes Secrets (never logged), the fence policy is applied, and the bootstrap Job's
 // ConfigMap precedes the Job. The store components come from a BOM with them declared (BOM1).
@@ -661,11 +671,7 @@ func TestStoreRunStages(t *testing.T) {
 			p.wl.put("/apis/apiextensions.k8s.io/v1/customresourcedefinitions/ciliumnetworkpolicies.cilium.io", map[string]any{
 				"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition", "metadata": map[string]any{"name": "ciliumnetworkpolicies.cilium.io"}})
 		case "proxmox-csi-plugin":
-			p.wl.put("/apis/storage.k8s.io/v1/storageclasses/std", map[string]any{
-				"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass",
-				"metadata":    map[string]any{"name": "std", "uid": "33333333-3333-4333-8333-333333333333", "resourceVersion": "rv-1"},
-				"provisioner": csiDriver, "volumeBindingMode": "WaitForFirstConsumer", "reclaimPolicy": "Delete", "allowVolumeExpansion": true,
-				"parameters": map[string]any{"storage": "local-lvm", "csi.storage.k8s.io/fstype": "ext4"}})
+			p.wl.put("/apis/storage.k8s.io/v1/storageclasses/std", stdStorageClass("rv-1"))
 		}
 		return nil
 	}
@@ -761,14 +767,18 @@ func TestStoreRunStages(t *testing.T) {
 		t.Fatal("a shared backup user's keys are still on the database provider")
 	}
 	// And the provider reads that body as a platform-managed backup store: the fence admits the internal store, the
-	// policy is the platform one, and the row is a PostgreSQL-only provider.
+	// policy is the platform one, and a catalog with more engines keeps it.
 	var es externalservice.ExternalService
 	if raw, _ := json.Marshal(dbBody); json.Unmarshal(raw, &es) != nil {
 		t.Fatal("database provider body does not decode")
 	}
 	dc := es.DbaasConfig()
-	if !dc.Backup.PlatformManaged || !dc.Backup.Enabled() || !dc.EgressFence || dc.Validate() != nil || dc.BackupPolicy() != "platform-postgresql-v1" {
+	if !dc.Backup.PlatformManaged || !dc.Backup.Enabled() || !dc.EgressFence || dc.Validate() != nil || dc.BackupPolicy() != "platform-db-v1" {
 		t.Fatalf("built dbaas config: %+v (validate %v)", dc, dc.Validate())
+	}
+	dc.Engines[dbaas.EngineMariaDB] = dbaas.EngineOffer{Versions: []string{"11.8"}}
+	if dc.BackupPolicy() != "platform-db-v1" {
+		t.Fatalf("a second engine lost the platform store: %v", dc.Validate())
 	}
 }
 

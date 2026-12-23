@@ -72,7 +72,9 @@ const (
 	CodeObjectStorePreserved = "object_store_preserved"
 	// CodeVolumeDeleteFailed: a recorded volume of the platform could not be deleted at Remove.
 	CodeVolumeDeleteFailed = "volume_delete_failed"
-	CodeCredentialsMissing = "credentials_missing"
+	// CodePlatformTokenDeleteFailed: a platform token (capmox@pve!capi or csi@pve!csi) could not be listed or deleted at Remove.
+	CodePlatformTokenDeleteFailed = "platform_token_delete_failed"
+	CodeCredentialsMissing        = "credentials_missing"
 	// CodeSeedLost: a seed that became ready is gone or no longer ours. It is never rebuilt automatically, because a
 	// new, empty seed would orphan the workload's Cluster API state.
 	CodeSeedLost = "seed_lost"
@@ -212,6 +214,9 @@ type StageReceipt struct {
 	MachineDeploymentsDeleted []string       `json:"machineDeploymentsDeleted,omitempty"`
 	// Resynced are the Applications whose failed sync this run started again (once each).
 	Resynced []string `json:"resynced,omitempty"`
+	// Compared are the Applications, each with the sum of its source, that ArgoCD compared anew for this run and found
+	// Synced with nothing to sync (compareAgain).
+	Compared []string `json:"compared,omitempty"`
 	// CAPMOXWokenAt is when this run made CAPMOX look at a ProxmoxCluster an earlier run had left without a condition.
 	CAPMOXWokenAt *time.Time `json:"capmoxWokenAt,omitempty"`
 	// SandboxMachinesAt is when this run first found machines of the separate sandbox cluster that were not Running yet:
@@ -223,6 +228,14 @@ type StageReceipt struct {
 	// RollChecked is the highest step of a roll whose comparison this run read before the step's sync and found
 	// nothing out of sync beyond the step's own unit (rolloutGate with a step).
 	RollChecked int `json:"rollChecked,omitempty"`
+	// PauseStep is the highest step of a roll that waited for the autoscaler to stop, from when it had pauseStall for
+	// it, and PausedStep the highest whose wait ended (pauseAutoscaler).
+	PauseStep  int `json:"pauseStep,omitempty"`
+	PausedStep int `json:"pausedStep,omitempty"`
+	// BoundsWritten: ArgoCD has synced the new limits of a group that this run stopped the autoscaler for (cluster).
+	BoundsWritten bool `json:"boundsWritten,omitempty"`
+	// MemoryHeld: the memory of the groups that autoscale was found free and held on the provider (holdMemory).
+	MemoryHeld bool `json:"memoryHeld,omitempty"`
 }
 
 // Terminal reports a run state that will not change any more.

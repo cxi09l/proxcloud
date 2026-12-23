@@ -44,7 +44,8 @@ package externalservice
 //	      }                                  // ⚠ every version MUST have a key in the chart's
 //	                                         // engineVersion→image map (_helpers.tpl) — an
 //	                                         // unmapped version passes Validate and then hard-
-//	                                         // fails the ArgoCD render
+//	                                         // fails the ArgoCD render. PostgreSQL 14 may stay
+//	                                         // listed: a new database of it is refused (dbaas.VersionRetired)
 //	    },
 //	    "namespacePlacement": {              // optional: pins every pod of pc-db-* to a node group through the
 //	                                         // PodNodeSelector/PodTolerationRestriction namespace annotations
@@ -75,16 +76,7 @@ import (
 // IsDbaas reports whether this is a Managed-Database provider (config.provider == "dbaas").
 func (e *ExternalService) IsDbaas() bool { return e.Provider() == "dbaas" }
 
-// DbaasRegion is config.region, falling back to the first configured region (ceph precedent).
-func (e *ExternalService) DbaasRegion() string {
-	if r := str(e.Config["region"]); r != "" {
-		return r
-	}
-	if rs := e.RegionNames(); len(rs) > 0 {
-		return rs[0]
-	}
-	return ""
-}
+func (e *ExternalService) DbaasRegion() string { return e.providerRegion() }
 
 // dbaasBackupConfig assembles the operator-configured object store. The credentials come from
 // the provider SECRET, never from config: they are as sensitive as the kubeconfig and must be

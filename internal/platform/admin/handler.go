@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/mutex-solutions/proxcloud/internal/cloud"
+	"github.com/mutex-solutions/proxcloud/internal/cloud/csigw"
 	"github.com/mutex-solutions/proxcloud/internal/cloud/dbaas"
 	"github.com/mutex-solutions/proxcloud/internal/cloud/kamaji"
 	"github.com/mutex-solutions/proxcloud/internal/cloud/pve"
@@ -28,6 +29,8 @@ import (
 	"github.com/mutex-solutions/proxcloud/internal/platformlife"
 	"github.com/mutex-solutions/proxcloud/internal/providerattach"
 	"github.com/mutex-solutions/proxcloud/internal/templateupdates"
+	"github.com/mutex-solutions/proxcloud/internal/updatecheck"
+	"github.com/mutex-solutions/proxcloud/internal/version"
 	"github.com/mutex-solutions/proxcloud/pkg/httpx"
 	"github.com/mutex-solutions/proxcloud/pkg/textcrypt"
 )
@@ -85,6 +88,10 @@ type Handler struct {
 	kamajiFor func(es *externalservice.ExternalService) (*kamaji.Service, error)
 	// csiMigrate moves a cluster onto the CSI gateway (nil → 501).
 	csiMigrate CSIMigrator
+	// gatewayTokens sets up the CSI gateway's Proxmox token (nil: the gateway reads as off); blockVolumesEnable gives an
+	// existing cluster its StorageClasses (nil → 501).
+	gatewayTokens      *csigw.Tokens
+	blockVolumesEnable BlockVolumesEnabler
 	// workerFirewall reads and switches a cluster's worker firewall (nil → 501).
 	workerFirewall WorkerFirewall
 	// lbEnable gives a cluster its load balancer controller in class-only mode (nil → 501).
@@ -123,6 +130,8 @@ type Handler struct {
 	durableValidate      func(*durablejobs.Job) error
 	// templateUpdates is the GHCR template update service (SetTemplateUpdates; nil → 503).
 	templateUpdates *templateupdates.Service
+	// updateCheck is the daily update check (SetUpdateCheck; nil → 503).
+	updateCheck *updatecheck.Checker
 	// sandboxClusterFor reads a sandbox provider's prepull DaemonSets (templateupdates_sandbox.go).
 	sandboxClusterFor func(es *externalservice.ExternalService) (SandboxCluster, error)
 	// providerAttach is the bulk attach of a provider to existing projects (SetProviderAttach; nil → 503); canAttach
@@ -438,6 +447,7 @@ func (h *Handler) Routes(r chi.Router) {
 		// applied by deploy/seed, and the FE never calls it). Removing the routes closes the
 		// unauthenticated setup-tampering surface entirely. The status GET stays (registered above).
 		h.routeHmacKey(r)
+		h.routeUpdateCheck(r)
 		h.routeMCPReach(r) // whether /mcp is usable from outside (mcpreach.go)
 		h.routeInstanceMetadata(r)
 
@@ -701,9 +711,10 @@ type AdminProfileDto struct {
 	Role        string   `json:"role,omitempty"`
 	Pending     bool     `json:"pending"` // primitive — always emitted; /me never sets it → false
 	Permissions []string `json:"permissions"`
+	Version     string   `json:"version"` // of the portal, for the console's sidebar
 }
 
-// me returns the caller's admin profile: sub/role + expanded permission keys
+// me returns the caller's admin profile: sub/role + expanded permission keys + the portal's version
 // (+ the User's email/names when a User doc exists; omitted otherwise, e.g. the master admin).
 func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 	role, granted, ok := h.adminContext(r)
@@ -712,7 +723,7 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rc := httpx.RC(r.Context())
-	dto := AdminProfileDto{Sub: rc.Sub, Role: role, Permissions: ExpandPatterns(granted)}
+	dto := AdminProfileDto{Sub: rc.Sub, Role: role, Permissions: ExpandPatterns(granted), Version: version.String()}
 	if u, err := h.users.FindBySub(r.Context(), rc.Sub); err == nil && u != nil {
 		dto.Email, dto.FirstName, dto.LastName = u.Email, u.FirstName, u.LastName
 	}

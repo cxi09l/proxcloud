@@ -68,11 +68,6 @@ func TestSpecValidate(t *testing.T) {
 	if err := bad.ValidateCreate(d); err == nil || !strings.Contains(err.Error(), "is not a CIDR") {
 		t.Errorf("not a cidr: %v", err)
 	}
-	bad = testSpec()
-	bad.NodeGroups[1].Autoscale = true
-	if err := bad.Validate(d); err == nil || !strings.Contains(err.Error(), "autoscaling") {
-		t.Errorf("autoscale: want a refusal, got %v", err)
-	}
 	// Flavor allowlist: when configured, only listed flavors pass.
 	allow := d
 	allow.Flavors = []string{"m5.large"}
@@ -453,6 +448,9 @@ type fakeAPI struct {
 	deleted    []string
 	deleteErr  map[string]error             // name → what DeleteCR answers for that object alone
 	annotated  map[string]map[string]string // ns/name → annotations
+
+	beforeApply func() // runs once, when an Application apply arrives
+	getAppErr   error  // an Application cannot be read
 }
 
 func (f *fakeAPI) ListCRs(_ context.Context, _, _, plural, _, _ string) ([]map[string]any, error) {
@@ -461,6 +459,12 @@ func (f *fakeAPI) ListCRs(_ context.Context, _, _, plural, _, _ string) ([]map[s
 		return nil, err
 	}
 	return f.crs[plural], f.crsErr
+}
+
+// ListCRsAllNamespaces answers the MachineDeployments alone, the one kind the package lists that way.
+func (f *fakeAPI) ListCRsAllNamespaces(_ context.Context, _, _, plural, _ string) ([]map[string]any, error) {
+	f.listed = append(f.listed, "all "+plural)
+	return f.mds, f.crsErr
 }
 
 func (f *fakeAPI) DeleteCR(_ context.Context, _, _, plural, ns, name string) error {
@@ -574,6 +578,19 @@ func (f *fakeAPI) DeleteSecret(_ context.Context, ns, name string) error {
 func (f *fakeAPI) ApplyApplication(_ context.Context, app map[string]any) error {
 	meta := app["metadata"].(map[string]any)
 	key := meta["namespace"].(string) + "/" + meta["name"].(string)
+	if then := f.beforeApply; then != nil {
+		f.beforeApply = nil
+		then()
+	}
+	// As the API server: an apply with a uid never creates, and one without it does, giving the object its uid.
+	if f.apps[key] == nil {
+		if meta["uid"] != nil {
+			return &kamajik8s.APIError{Status: 409, Message: "uid mismatch: no existing object was found"}
+		}
+		meta["uid"] = "uid-" + key
+	} else if at := dig(f.apps[key], "metadata", "deletionTimestamp"); at != nil { // an apply does not end a delete
+		meta["deletionTimestamp"] = at
+	}
 	// Same-field-manager SSA: the applied object REPLACES the manager's owned field set — a
 	// field absent from the patch is an ownership retraction and gets REMOVED. The earlier
 	// "merge only spec.source" approximation here hid exactly the prod 422 (a partial
@@ -581,8 +598,11 @@ func (f *fakeAPI) ApplyApplication(_ context.Context, app map[string]any) error 
 	f.apps[key] = app
 	return nil
 }
-func (f *fakeAPI) GetApplication(_ context.Context, ns, name string) (map[string]any, error) {
-	return f.apps[ns+"/"+name], nil
+func (f *fakeAPI) GetApplication(ctx context.Context, ns, name string) (map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return f.apps[ns+"/"+name], f.getAppErr
 }
 
 // matchSelector applies a "k=v[,k2=v2…]" label selector against metadata.labels.

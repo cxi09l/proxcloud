@@ -421,9 +421,9 @@ sequenceDiagram
 
 | Symbol | Location | Role |
 |---|---|---|
-| `pveCreateNetwork` | `internal/platform/project/cloud_network_pve.go:78` | `POST /project/{id}/cloud {type:NETWORK}` on a Proxmox provider |
-| `lockSDN`, `withSDNLock` | `cloud_network_pve.go:38`, `:54` | Platform-wide `sdn-apply` lock (PostgreSQL); busy returns 409, a crashed holder expires after 3 minutes |
-| `pvePickCIDR` | `cloud_network_pve.go:255` | Requested CIDR must sit inside `cidrPool`, be `/29` or larger and overlap nothing; blank picks the first free `/24` |
+| `pveCreateNetwork` | `internal/platform/project/cloud_network_pve.go` | `POST /project/{id}/cloud {type:NETWORK}` on a Proxmox provider |
+| `lockSDN`, `withSDNLock` | `cloud_network_pve.go` | Platform-wide `sdn-apply` lock (PostgreSQL), extended while the holder works; busy returns 409, a crashed holder expires after 3 minutes. `withSDNLock` asks `BeforeApply` first: 409, nothing staged |
+| `pvePickCIDR` | `cloud_network_pve.go` | Requested CIDR must sit inside `cidrPool`, be `/29` or larger and overlap nothing; blank picks the first free `/24` |
 | `Service.SubnetCIDRs` | `internal/cloud/pve/network.go:298` | Every subnet on the cluster (all zones, all projects, foreign vnets), read under the lock |
 | `Service.CreateNetwork` | `network.go` | Stages vnet `v<5 base36>` with alias `st:<projectId>:<name>`, then its subnet (gateway, SNAT, and a DHCP range only when the caller asks: the create handler asks only in a zone with a DHCP server) |
 | `Service.ZoneDHCP`, `pveNetFlags` | `network.go`, `cloud_network_pve.go` | Whether Proxmox hands out addresses in a zone: the live zone's `dhcp` field, or for a zone not made yet what `EnsureZone` will give it (a simple zone, unless `ZoneConfig.NoDHCP`). The create defaults `enableDhcp` from it and refuses `true` with a `400` where it is false |
@@ -436,8 +436,10 @@ sequenceDiagram
 | `Service.deleteClusterRule` | `network.go` | Deletes a rule by identity: fresh position, sent with the list's digest, so a list edited in between can never cost another rule |
 | `Job.reconcileIsolation` | `internal/cloud/syncjob/job.go` | Per sync cycle and project, under the `sdn-apply` lock; a busy lock skips to the next cycle |
 | `Client.ManagementCIDRs` | `internal/cloud/pve/cluster.go` | The networks of the bridges carrying a node's own IP or gateway; always blocked |
-| `Service.ApplyAndWait` | `network.go:553` | `PUT /cluster/sdn` and wait for the task |
-| `pveDeleteNetwork` | `cloud_network_pve.go:175` | Refuses while a pool VM NIC uses the vnet; deletes, re-reconciles, stages an empty project zone for removal, applies once (PVE accepts both in one apply) |
+| `Service.ApplyAndWait` | `network.go` | `BeforeApply`, then `PUT /cluster/sdn` and wait for the task, 10 minutes at most |
+| `Service.BeforeApply`, `Service.LegStates`, `ApplyRefused` | `internal/cloud/pve/applyguard.go` | Refuses an apply while a node has a hand-made leg on the platform bridge of any provider's installation where a node may need one (`LegBridges`, the condition of the node leg command) or could not say so, has an unapplied network edit or cannot be read, and while an SDN edit that is not ProxCloud's is staged; `config.network.applyGuard: "off"` switches it off |
+| `Job.checkNetworkChanges` | `internal/cloud/syncjob/job.go` | Per sync cycle and provider: stores the guard's answer as `config.networkChanges`, one alert and audit row per change |
+| `pveDeleteNetwork` | `cloud_network_pve.go` | Refuses while a pool VM NIC uses the vnet; deletes, re-reconciles, stages an empty project zone for removal, applies once (PVE accepts both in one apply) |
 | `Client.AddClusterFirewallRule`, `DeleteClusterFirewallRule` | `internal/cloud/pve/firewall.go` | Cluster firewall REST calls |
 
 **Isolation modes** (`config.network.isolation` on the provider):
@@ -611,7 +613,7 @@ Invariants:
 | `Service.PushHAProxy`, `HAProxyServing`, `SetVMInboundPorts`, `LBHealth` | `lb.go` | Install if dpkg does not report the packages installed (`lbReadyScript`: installed is asked before "a package manager runs", so an installed appliance is ready while apt runs; `ErrLBPackageBusy` only while dpkg is at work on a package of the appliance's own, asked again as the first step of each apply, `lbPkgGateHAProxy`); sshd masked by the install and by every apply (`lbNoSSH`); a certificate file made empty with mode 0600 before the agent writes into it (`lbCertPrepareScript`); `haproxy -c`, swap, start if stopped, reload through the master socket in every case, then every `bind` must be a socket HAProxy listens on, or the old file goes back and nothing is recorded (`haproxyReload`, `lbServingFn`); before the reload the members' state is saved (`show servers state` to `/var/lib/haproxy/server-state`, which the config reads back; no file when HAProxy does not answer); the same listen check as a read, with the hash of the config file and, for a config with a TLS listener, the state of its certificate files in the same command; listener ports on the VM firewall (the sandbox entry's; a load balancer uses `SetLBRules`); `show stat`, with the listeners and members the running HAProxy does not hold |
 | `Client.GuestStart`, `GuestRun`, `GuestWriteFile` | `internal/cloud/pve/agent.go` | Guest agent `exec` and `file-write`; only ever used on a VM with the `pc-lb-` tag |
 | `PublicIPRepo.AllocateBeforeRow` | `internal/platform/project/publicip_pve.go` | A public address taken during the build, which `orphanIPs` must not read as a reused vmid |
-| `Handler.pveCreateLBPair`, `lbBuildAppliance`, `lbPlugPairPublic` | `internal/platform/project/cloud_lb_pair_pve.go` | The pair (`ha`, default for a new balancer): quota for two servers and the address first, the VIP as an address of owner `lb:<id>` with its `FLOATING_IP` row written then (`lbOwnAddressRows`), two builds in spread group `lb-<id>`, the second pinned to the first one's node on a `simple` zone (`pveAppliance.node`); `net1` without `ipconfig1`, the VIP in its ip filter set; a public network that is an SDN vnet refused |
+| `Handler.pveCreateLBPair`, `lbBuildAppliance`, `lbPlugPairPublic` | `internal/platform/project/cloud_lb_pair_pve.go` | The pair (`ha`, default for a new balancer): quota for two servers and the address first, the VIP as an address of owner `lb:<id>` with its `FLOATING_IP` row written then (`lbOwnAddressRows`), two builds in spread group `lb-<id>`, on a `simple` zone the second pinned to the first one's node, and the first of a cluster's pair to its workers' (`pveAppliance.node`, `lbWorkersNode`); `net1` without `ipconfig1`, the VIP in its ip filter set; a public network that is an SDN vnet refused |
 | `Handler.lbApplyPair`, `lbPairStatus`, `lbPushOrder`, `lbVMUnseen` | `cloud_lb_pair_pve.go`, `cloud_lb_pve.go` | An appliance missing from the VM list is gone only when its VMID is free (else `down`, out of sight); firewall and ip filter on both before keepalived; each appliance asked what it runs, both at once; keepalived, then HAProxy and the UDP service at once, per appliance, the standby first and an appliance keepalived never ran on last (it gets none in a pass in which an appliance keepalived runs on refused its keepalived push), each when its hash differs or the service does not run its config (a stopped one is started); an appliance with no peer gets keepalived all the same and serves alone; HAProxy never before keepalived; a config an appliance refused goes to no other one in that pass and is logged without the guest's words; a paused appliance holds nothing; state read again after a push; a replace's planned switch waits for the peer's UDP members (`lbPlannedSwitch`, 30 s at most); an appliance that cannot take a push now holds it, the ones after it in the order wait with it for `lbHoldWindow` (`heldSince`), and the platform tries again by itself (`lbRetry`, also for a balancer on one VM and for a cluster's pair: six times, 20 s apart, which the row says in `lbRetrySays`, and one WARN line when they end with the change still waiting); one INFO line per push taken and one WARN per push held or refused, with the reason's class; `ACTIVE` (also while an appliance that serves waits for a change: `up` with the reason, `lbAppWaits`), `DEGRADED` (one up, or both holding the address; the message names the cause and its remedy), `DOWN` (never while an appliance serves) |
 | `Handler.lbPairHealth`, `lbCorrectRoles` | `cloud_lb_pair_pve.go` | `GET_HEALTH` of a pair: each appliance's role read at the call, an appliance that cannot be read listed as unreachable, the members asked of the appliance that holds the address now (of one that answers while none does), and the row's roles corrected by that read when they differ; the read's own mark "it cannot be reached", and the pass's two marks for an appliance it could not read ("its VM is stopped; starting it", "it does not answer"), are taken back by a later read that reaches the appliance and finds it serving (`lbUnreachable`; a pass's mark stays on an appliance that is behind a change), and a read that reaches none writes nothing |
 | `Handler.pveLBReplace`, `lbReplace`, `lbReplaceStep`, `lbTakeOut`, `lbPutIn` | `cloud_lb_pair_pve.go` | `REPLACE_APPLIANCES`: per old appliance, the standby first, a planned switch (keepalived stopped), the VM destroyed, a new one built and waited for; the row's status stated again whenever an appliance leaves or joins it |
@@ -645,7 +647,7 @@ Invariants:
 | `Service.SetIPFilter` | `firewallsvc.go:295` | Makes an ipfilter set hold exactly the given CIDRs; a changed set is dropped and rebuilt (fail closed) |
 | `defaultGroupRules`, `EnsureDefaultSecurityGroup` | `firewallsvc.go:351`, `:361` | Project `default` group: ingress from `cidrPool` only (other tenants are already dropped by the isolation rules) |
 | `Service.ServerSecurityGroups` | `firewallsvc.go:386` | Resolve the user's group names or ids to owned groups; none given means the default group |
-| `pvePublicNetworkAction` | `internal/platform/project/cloud_network_pve.go:315` | `ATTACH_PUBLIC_NETWORK` / `DETACH_PUBLIC_NETWORK` on a server |
+| `pvePublicNetworkAction` | `internal/platform/project/cloud_network_pve.go` | `ATTACH_PUBLIC_NETWORK` / `DETACH_PUBLIC_NETWORK` on a server |
 | `PublicIPRepo.Allocate`, `allocatePublicIP`, `pickPublicIP` | `internal/platform/project/publicip_pve.go:75`, `:101`, `:125` | Lowest free address of the network's pool; insert with primary key `serviceId/networkId/ip`, retry on a duplicate |
 | `Client.ManagementBridges` | `internal/cloud/pve/cluster.go:85` | Bridges carrying a node's own IP or gateway; a public network on one is refused |
 
@@ -679,6 +681,7 @@ Invariants:
 | `Handler.pveQuotaUsage` | `cloud_quota_pve.go:103` | Sums the project's cache rows on the provider: servers, vCPUs, RAM, networks, volume GB |
 | `pveResizeDemand` | `internal/platform/project/cloud_writes_pve.go:591` | Resize demand = new flavor minus cached flavor for vCPUs, RAM and boot disk |
 | `Handler.enforcePVEGPUQuota` | `cloud_writes_pve.go:605` | GPU quota per model; a resize frees the replaced flavor's GPUs first |
+| `kamajiEnforceQuota` / `kamajiSiblingGap` | `internal/platform/project/cloud_kamaji_create.go` | Kubernetes worker quota: rows and `prev`, plus the sibling clusters' requested workers (`ListClusterValues` less their worker rows), read and written under `kamajiPlaceLock` |
 | `BootstrapProxmoxOnto` | `internal/platform/project/bootstrap.go` | Pool, default security group, binding; writes no quota (`pveQuotaLimits` applies the provider default live to a project without its own) |
 
 Keys: `servers`, `vcpus`, `ramMb`, `diskGb`, `networks`, `floatingIps`, plus the
@@ -733,6 +736,8 @@ flowchart TB
 | `Service.chargeBillingResource` | `billingjob.go:128` | Per provider: resolve resources, select plans and rules, rate |
 | `Service.billingResources` | `billingjob.go:252` | Every active project of the profile bound to the provider |
 | `GetBillingResources`, `stampResourceValues` | `internal/cloud/billingresource/billingresource.go:26`, `:55` | Cache rows to billing resources via the type registry; stamps region, service id, createdAt |
+| `MergeServerAddons`, `settleAddons` | `internal/cloud/server_addons.go` | A server's snapshots and protection live in its row's data. Every write of a stored server row settles them under the row lock: one that was on the row is live there or archived as a `SERVER_ADDON` history row, never both, never neither; a late writer cannot end what began after its read, nor bring back what ended. A running protection keeps the start its row holds whatever the VM's tag says; one seen after its end is a new one |
+| `GetArchivedBillingResources` | `internal/cloud/billingresource/billingresource.go` | History rows of the cycle to billing resources with their end, so the last interval is billed. A `SERVER_ADDON` row goes to the server provider, which makes that add-on's line only |
 | Registry | `cmd/api/main.go` (`billingRegistry`) | Server (with its snapshots and protection), volume, floating IP, image, K8s cluster, DB cluster, bucket, share, sandbox, sandbox snapshot, function. A load balancer bills as the VM, disk and address it is made of |
 | `FunctionProvider.GetBillingInformation` | `internal/cloud/billingresource/function.go` | `function` unit charged by its running intervals: `chargeFrom` = the interval's start, `variableRate`, the ended intervals as `earlierInterval` resources, not eligible until a start is seen serving, nothing for an interval that ended before the cycle; a stale sandbox provider's function time is written off in `Service.billingResources` |
 | `ServerProvider.GetBillingInformation` | `internal/cloud/billingresource/server.go:34` | `instance` unit (flavor, GPU) plus `instance_traffic` unit; not billed in DELETED, ERROR, UNKNOWN, BUILD |
@@ -934,7 +939,8 @@ sequenceDiagram
   SJ->>SJ: right after each destroy, PublicIPRepo.ReleaseServerBefore: the project's addresses of that vmid made before it (own 30 s context)
   SJ->>PVE: pool VMs (a build-named VM, or one without the proxcloud tag and without a row, is no server)
   SJ->>R: Reconcile rows
-  BJ->>R: every minute, GetBillingResources
+  SJ->>R: a snapshot or protection that ended: its SERVER_ADDON history row, in the row's transaction
+  BJ->>R: every minute, GetBillingResources, and the rows archived this month
   BJ->>BJ: instance and traffic units, rate, bill item
 ```
 
@@ -953,6 +959,7 @@ sequenceDiagram
   SPA->>H: POST cloud type NETWORK, name, cidr optional
   H->>H: enforcePVEQuota networks 1
   H->>L: lock (409 if busy)
+  H->>PS: BeforeApply: node legs, unapplied node and SDN edits (409 paused, nothing staged)
   H->>PS: SubnetCIDRs
   PS->>PVE: list vnets and subnets, all projects
   H->>H: pvePickCIDR inside cidrPool, no overlap
@@ -1016,6 +1023,7 @@ sequenceDiagram
   T->>L: unlock
   T->>IP: ReleaseProject
   T->>R: archive the project's rows
+  T->>T: remove the project's invitations, cancel their queued mail
   T->>T: mark project DELETED (or stay DELETE_IN_PROGRESS for the next sweep)
 ```
 

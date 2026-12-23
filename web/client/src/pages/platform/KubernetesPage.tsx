@@ -4,7 +4,7 @@
 // service and mirrors CreateServerPage's flavor gating:
 // quota + region GPU capacity + no ephemeral/swap flavors + the admin's kubernetesFlavorIds
 // allowlist. Actions map to Go cloud_kamaji.go: create/delete + GET_KUBECONFIG / UPGRADE /
-// SET_NODE_GROUPS / SET_OIDC / GET_LOAD_BALANCER / RELEASE_LOAD_BALANCER_ADDRESS.
+// SET_NODE_GROUPS / SET_OIDC / GET_LOAD_BALANCER / RELEASE_LOAD_BALANCER_ADDRESS / ENABLE_BLOCK_VOLUMES.
 import { useCallback, useMemo, useState } from "react"
 import { useNavigate, useParams } from "react-router-dom"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
@@ -36,12 +36,13 @@ import {
   useCloudList, useCloudScope, useLocations, useProject, useProjectGpuCapacity, useProjectId, useProjectQuota, useProjectServices,
 } from "@/lib/hooks"
 import { gpuCapacityViolations, serverQuotaViolations } from "@/lib/quota"
-import type { CloudResource, Location } from "@/lib/types"
+import type { CloudResource, Location, ProjectService, QuotaMetric } from "@/lib/types"
 import { isPrivateNetwork, networkName } from "../network/NetworksPage"
 import { ApplianceList, type ClusterCertificate, ClusterServices, type Health, type LB } from "../network/LoadBalancersPage"
 import { serverName, serverStatus, serverIPs } from "../servers/serverFields"
 
 type Cluster = Record<string, any>
+type BlockVolumes = ProjectService["kubernetesBlockVolumes"]
 type NodeGroupRow = {
   name: string
   flavorId: string
@@ -53,7 +54,8 @@ type NodeGroupRow = {
   rootDisk: string // GiB — nodes always boot from a volume, see DEFAULT_ROOT_DISK_GIB
   labels: string // "k=v,k2=v2"
   taints: string // "key=val:NoSchedule,…"
-  // How many hosts run this group's workers now (existing groups only; never sent).
+  // How many hosts run this group's workers now (existing groups only; never sent). For an autoscaled group the most
+  // it can be: where its nodes above the minimum run is not in the row.
   hostsInUse?: number
 }
 // LIST_FLAVORS rows come back in the same shape CreateServerPage consumes: the Proxmox flavor
@@ -174,8 +176,16 @@ const PROGRESS_TEXT: Record<string, string> = {
 // the Machine's phase), so the text names the likely one: the endpoint, on a path the tenant can neither see nor repair.
 const NOT_JOINED_ATTENTION =
   "The machine runs but has not joined the cluster: most likely it could not reach the cluster's endpoint. Contact the operator, who can read the join error of the machine and check the path from your network to the endpoint. A machine that failed to join does not try again by itself: once the cause is repaired, use Replace on that machine, next to this node group's status in the table of node groups or in the list of instances below. It makes a new machine in its place and keeps the node count."
-const progressText = (p?: Progress) =>
-  p?.code === "not_joined" && p.attention ? NOT_JOINED_ATTENTION : (PROGRESS_TEXT[p?.code ?? ""] ?? PROGRESS_TEXT.provisioning)
+// An autoscaled group has no count to reduce: above its minimum the autoscaler takes a machine that failed away itself.
+const AUTOSCALED_FAILED =
+  "Above the group's minimum the autoscaler removes this machine within about 25 minutes and tries again later. If it stays, pick a smaller flavor or contact the operator."
+const AUTOSCALED_TEXT: Record<string, string> = {
+  no_capacity: `The host has no free capacity for this machine. ${AUTOSCALED_FAILED}`,
+  vm_create_failed: `Creating the virtual machine failed. ${AUTOSCALED_FAILED}`,
+}
+const progressText = (p?: Progress, autoscale = false) =>
+  p?.code === "not_joined" && p.attention ? NOT_JOINED_ATTENTION
+    : ((autoscale && AUTOSCALED_TEXT[p?.code ?? ""]) || (PROGRESS_TEXT[p?.code ?? ""] ?? PROGRESS_TEXT.provisioning))
 function sinceText(since?: string): string {
   const t = since ? Date.parse(since) : NaN
   if (Number.isNaN(t)) return ""
@@ -197,9 +207,11 @@ function AttentionBadge() {
 }
 // Poll while the platform works on a cluster. One that needs attention is waiting for a person,
 // so it is read once a minute instead of every 15 s (see clusterBusy).
+// An autoscaled group changes its size on its own, so its cluster is read once a minute as well.
 function clusterPollMs(clusters: Cluster[]): number | false {
   if (clusters.some((c) => clusterBusy(c) && !clusterAttention(c))) return 15000
-  return clusters.some(clusterAttention) ? 60000 : false
+  const autoscaled = (c: Cluster) => ((c.node_groups as Cluster[]) ?? []).some((g) => g.autoscale === true)
+  return clusters.some((c) => clusterAttention(c) || autoscaled(c)) ? 60000 : false
 }
 
 // Stable key for a location picker — the API array order is not stable, so never key by index.
@@ -234,7 +246,8 @@ function isUpgradeTarget(current: string, target: string): boolean {
 }
 
 // Total desired worker capacity across node groups — fixed groups contribute `count`,
-// autoscale groups their min–max range. Rendered as "n" when min === max, else "min–max".
+// autoscale groups their min–max range. Rendered as "n" when min === max, else "min–max (auto)":
+// only an autoscaled group makes the two differ.
 function desiredNodes(c: Cluster): { min: number; max: number } {
   let min = 0
   let max = 0
@@ -288,8 +301,10 @@ function rowsToSyncGroups(rows: NodeGroupRow[]): Cluster[] {
     // dataGroupsToRows falls back to 120 when this is absent — the patch must carry it, or
     // re-opening the editor before the next sync silently resizes every pool's root disk.
     ...(Number(g.rootDisk) > 0 ? { root_volume_gib: Number(g.rootDisk) } : {}),
+    // An autoscaled group's count is its minimum; its replicas stay the live count, which the editor starts from
+    // when autoscaling is switched off again before the next sync.
     ...(g.autoscale
-      ? { autoscale: true, min: Number(g.min), max: Number(g.max) }
+      ? { autoscale: true, min: Number(g.min), max: Number(g.max), count: Number(g.min), replicas: Math.max(Number(g.count) || 0, Number(g.min)) }
       : { count: Number(g.count) }),
     ...(parseLabels(g.labels) ? { labels: parseLabels(g.labels) } : {}),
     ...(g.taints.trim() ? { taints: g.taints.split(",").map((t) => t.trim()).filter(Boolean) } : {}),
@@ -309,26 +324,38 @@ function oidcToSyncShape(oidc: Record<string, string>): Record<string, string> {
   return Object.fromEntries(Object.entries(oidc).map(([k, v]) => [oidcSnakeKeys[k] ?? k, v]))
 }
 
+// Why an autoscaled group's limits would be refused, in the server's words; "" when they are fine.
+function limitsProblem(g: NodeGroupRow): string {
+  if (!g.autoscale) return ""
+  const [min, max] = [Number(g.min), Number(g.max)]
+  if (!Number.isInteger(min) || min < 1) return "Min must be 1 or more."
+  return Number.isInteger(max) && max >= min ? "" : "Max must be min or more."
+}
+
 function groupValid(g: NodeGroupRow): boolean {
   if (!g.name.trim() || !g.flavorId) return false
   // Mirrors the backend/chart rule: the group name becomes a Kubernetes object name.
   if (!/^[a-z][a-z0-9-]+[a-z0-9]$/.test(g.name.trim())) return false
   if (Number(g.rootDisk) < 1) return false
-  if (g.autoscale) return Number(g.min) >= 1 && Number(g.max) >= Number(g.min)
+  if (g.autoscale) return !limitsProblem(g)
   return Number(g.count) >= 1
+}
+
+// groupHostsInUse — on how many hosts a node group's workers run: its placement when the platform
+// stored one, else the even split over the hosts that hold its image. The placement of an autoscaled
+// group is that of its minimum, so its live nodes can be on more hosts.
+function groupHostsInUse(g: Cluster): number {
+  const placed = Object.values((g.placement as Record<string, number>) ?? {}).filter((n) => Number(n) > 0).length
+  if (placed && !g.autoscale) return placed
+  const hosts = String(g.image_id ?? "").split(",").filter((p) => p.includes("=")).length
+  return Math.max(placed, Math.min(hosts, Number((g.autoscale ? g.replicas : g.count) ?? 0)))
 }
 
 // dataGroupsToRows prefills the edit dialog from the cached cluster payload (snake_case sync shape).
 // Every field the editor can send has to come back here — SET_NODE_GROUPS is a full replace, so a
 // field displayed empty but actually set would be silently wiped on save.
-// groupHostsInUse — on how many hosts a node group's workers run: its placement when the platform
-// stored one, else the even split over the hosts that hold its image.
-function groupHostsInUse(g: Cluster): number {
-  const placed = Object.values((g.placement as Record<string, number>) ?? {}).filter((n) => Number(n) > 0).length
-  if (placed) return placed
-  const hosts = String(g.image_id ?? "").split(",").filter((p) => p.includes("=")).length
-  return Math.min(hosts, Number(g.count ?? 0))
-}
+// The hidden half of each group is filled too, for the Autoscale switch: switched off, a group starts from its live
+// count, so that applying it removes no node; switched on, from its count as the minimum, for the same reason.
 
 function dataGroupsToRows(c: Cluster): NodeGroupRow[] {
   const groups = (c.node_groups as Cluster[]) ?? []
@@ -337,10 +364,10 @@ function dataGroupsToRows(c: Cluster): NodeGroupRow[] {
     name: String(g.name ?? ""),
     flavorId: String(g.flavor_id ?? ""),
     variant: String(g.image_variant ?? ""),
-    count: String(g.count ?? 1),
+    count: String((g.autoscale && Number(g.replicas)) || (g.count ?? 1)),
     autoscale: g.autoscale === true,
-    min: String(g.min ?? 1),
-    max: String(g.max ?? 5),
+    min: String(Number(g.min) || (g.count ?? 1)),
+    max: String(Number(g.max) || Math.max(5, Number(g.count ?? 1))),
     rootDisk: String(g.root_volume_gib ?? DEFAULT_ROOT_DISK_GIB),
     labels: Object.entries((g.labels as Record<string, string>) ?? {})
       .map(([k, v]) => `${k}=${v}`)
@@ -387,6 +414,12 @@ function useKubernetesData(pid: string) {
   // "Apply platform update" offer on its detail page.
   const platformVersionFor = useCallback(
     (serviceId?: string) => String(services.data?.find((s) => s.id === serviceId)?.kubernetesPlatformVersion ?? ""),
+    [services.data],
+  )
+
+  // Whether clusters of the location get block volumes (absent: the API does not say, and nothing is claimed).
+  const blockVolumesFor = useCallback(
+    (serviceId?: string) => services.data?.find((s) => s.id === serviceId)?.kubernetesBlockVolumes,
     [services.data],
   )
 
@@ -441,7 +474,12 @@ function useKubernetesData(pid: string) {
   //  - only ids on the kamaji service's kubernetesFlavorIds allowlist when one is configured,
   //  - flavors that exceed the project quota or the region's GPU capacity cannot be picked.
   const flavorOptionsFor = useCallback(
-    (kamajiServiceId?: string): FlavorOption[] => {
+    (kamajiServiceId?: string, editing = false): FlavorOption[] => {
+      // What is reserved may be the edited cluster's own room up to its maximum: only the server can tell.
+      const quota = projectQuota.data
+      const used = (m?: QuotaMetric) => m && { ...m, reserved: 0 }
+      const c = editing ? quota?.compute : undefined
+      const free = quota && c ? { ...quota, compute: { instances: used(c.instances), cores: used(c.cores), ramMb: used(c.ramMb) } } : quota
       const allow = new Set(
         (services.data?.find((s) => s.id === kamajiServiceId)?.kubernetesFlavorIds ?? []).filter(Boolean),
       )
@@ -451,7 +489,7 @@ function useKubernetesData(pid: string) {
         .map((f) => {
           const id = f.externalId ?? f.data?.id ?? ""
           const blocked =
-            serverQuotaViolations(projectQuota.data, f).length > 0 ||
+            serverQuotaViolations(free, f).length > 0 ||
             gpuCapacityViolations(gpuCapacity.data, f).length > 0
           const spec = [
             f.data?.vcpus != null ? `${f.data.vcpus} vCPU` : "",
@@ -487,7 +525,7 @@ function useKubernetesData(pid: string) {
 
   return {
     kLocs, kScope, computeScope, clusters,
-    versionsFor, variantsFor, platformVersionFor, rowServiceId, rowScope, flavorOptionsFor,
+    versionsFor, variantsFor, platformVersionFor, blockVolumesFor, rowServiceId, rowScope, flavorOptionsFor,
     invalidate, patchCluster,
   }
 }
@@ -496,7 +534,7 @@ export default function KubernetesPage() {
   const pid = useProjectId()
   const navigate = useNavigate()
   const {
-    kLocs, kScope, clusters, versionsFor, variantsFor, platformVersionFor, rowServiceId, rowScope, flavorOptionsFor, invalidate,
+    kLocs, kScope, clusters, versionsFor, variantsFor, platformVersionFor, blockVolumesFor, rowServiceId, rowScope, flavorOptionsFor, invalidate,
   } = useKubernetesData(pid)
   const { data, isLoading, isError, error, refetch, isFetching } = clusters
 
@@ -604,7 +642,7 @@ export default function KubernetesPage() {
         header: sortableHeader("Nodes"),
         cell: ({ row }) => {
           const { min, max } = desiredNodes(cluster(row.original))
-          return <span className="text-sm tabular-nums">{max > min ? `${min}–${max}` : min}</span>
+          return <span className="text-sm tabular-nums">{max > min ? `${min}–${max} (auto)` : min}</span>
         },
       },
       {
@@ -688,6 +726,7 @@ export default function KubernetesPage() {
           submitLabel="Create cluster"
           versions={createVersions}
           platformVersion={platformVersionFor(createLoc?.serviceId)}
+          blockVolumes={blockVolumesFor(createLoc?.serviceId)}
           variantsForVersion={(v) => variantsFor(createLoc?.serviceId, v)}
           flavors={createFlavorOptions}
          
@@ -742,7 +781,7 @@ export function KubernetesClusterDetailPage() {
   const navigate = useNavigate()
   const { resourceId = "" } = useParams()
   const {
-    clusters, versionsFor, variantsFor, platformVersionFor, rowServiceId, rowScope, flavorOptionsFor, invalidate, patchCluster,
+    clusters, versionsFor, variantsFor, platformVersionFor, blockVolumesFor, rowServiceId, rowScope, flavorOptionsFor, invalidate, patchCluster,
   } = useKubernetesData(pid)
   // A load balancer's page links to its cluster by the cluster's id.
   const resource = (clusters.data ?? []).find((r) => r.id === resourceId || r.externalId === resourceId)
@@ -808,7 +847,8 @@ export function KubernetesClusterDetailPage() {
           versions={versionsFor(rowServiceId(resource))}
           variantsForVersion={(v) => variantsFor(rowServiceId(resource), v)}
           platformVersion={platformVersionFor(rowServiceId(resource))}
-          flavors={flavorOptionsFor(rowServiceId(resource))}
+          blockVolumes={blockVolumesFor(rowServiceId(resource))}
+          flavors={flavorOptionsFor(rowServiceId(resource), true)}
          
           onDeleted={() => setDeleteOpen(true)}
           onPatch={(patch) => patchCluster(resource.id, patch)}
@@ -977,12 +1017,13 @@ function ClusterLoadBalancer({ pid, mode, gatewayFabric, view, release, resource
 
 // ── create/edit form ─────────────────────────────────────────────────────────
 function ClusterFormDialog({
-  title, submitLabel, versions, platformVersion, variantsForVersion, flavors, networks, networksLoading, onCreateNetwork, locations, locKey, onLocKey, onClose, onSubmit,
+  title, submitLabel, versions, platformVersion, blockVolumes, variantsForVersion, flavors, networks, networksLoading, onCreateNetwork, locations, locKey, onLocKey, onClose, onSubmit,
 }: {
   title: string
   submitLabel: string
   versions: string[]
   platformVersion: string
+  blockVolumes?: BlockVolumes
   variantsForVersion: (version: string) => string[]
   flavors: FlavorOption[]
   networks: NetworkOption[]
@@ -1169,6 +1210,10 @@ function ClusterFormDialog({
               </div>
             ))}
           </div>
+
+          {blockVolumes?.available === false ? (
+            <p role="note" className="border border-warning/40 bg-warning/5 p-3 text-sm">{blockVolumes.message}</p>
+          ) : null}
 
           <div className="grid gap-2">
             <Label htmlFor="k8s-network">Network</Label>
@@ -1359,11 +1404,25 @@ function NodeGroupsEditor({
               </p>
             </div>
           )}
-          <div className="grid grid-cols-2 items-end gap-3 sm:grid-cols-[1fr_1fr_auto]">
-            <div className="grid gap-2">
-              <Label htmlFor={`ng-count-${i}`}>Nodes</Label>
-              <Input id={`ng-count-${i}`} type="number" min={1} value={g.count} onChange={(e) => set(i, { count: e.target.value })} />
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <Label htmlFor={`ng-autoscale-${i}`} className="text-sm">Autoscale</Label>
+              <p id={`ng-autoscale-hint-${i}`} className="text-xs text-muted-foreground">
+                {g.autoscale && !limitsProblem(g)
+                  ? `Up to ${g.max} ${Number(g.max) === 1 ? "node" : "nodes"}. Each is billed as a server while it runs.`
+                  : "Adds nodes when pods do not fit and removes them when they are not needed."}
+              </p>
             </div>
+            <Switch id={`ng-autoscale-${i}`} checked={g.autoscale} aria-describedby={`ng-autoscale-hint-${i}`} onCheckedChange={(on) => set(i, { autoscale: on })} />
+          </div>
+          <div className={`grid items-end gap-3 ${g.autoscale ? "grid-cols-3 sm:grid-cols-[1fr_1fr_1fr_auto]" : "grid-cols-2 sm:grid-cols-[1fr_1fr_auto]"}`}>
+            {(g.autoscale ? (["min", "max"] as const) : (["count"] as const)).map((k) => (
+              <div key={k} className="grid gap-2">
+                <Label htmlFor={`ng-${k}-${i}`}>{{ min: "Min", max: "Max", count: "Nodes" }[k]}</Label>
+                <Input id={`ng-${k}-${i}`} type="number" min={1} value={g[k]} onChange={(e) => set(i, { [k]: e.target.value })}
+                  aria-invalid={(k !== "count" && !!limitsProblem(g)) || undefined} aria-describedby={k !== "count" && limitsProblem(g) ? `ng-limits-${i}` : undefined} />
+              </div>
+            ))}
             <div className="grid gap-2">
               <Label htmlFor={`ng-disk-${i}`}>Disk (GiB)</Label>
               <Input id={`ng-disk-${i}`} type="number" min={1} value={g.rootDisk} onChange={(e) => set(i, { rootDisk: e.target.value })} />
@@ -1376,6 +1435,7 @@ function NodeGroupsEditor({
               )}
             </div>
           </div>
+          {limitsProblem(g) ? <p id={`ng-limits-${i}`} className="text-xs text-destructive">{limitsProblem(g)}</p> : null}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="grid gap-2">
               <Label htmlFor={`ng-labels-${i}`}>Node labels (k=v, comma-separated)</Label>
@@ -1394,7 +1454,7 @@ function NodeGroupsEditor({
 
 // ── cluster detail body (the manage surface, rendered by the detail page) ────
 function ClusterDetail({
-  pid, scope, resource, versions, variantsForVersion, platformVersion, flavors, onDeleted, onPatch,
+  pid, scope, resource, versions, variantsForVersion, platformVersion, blockVolumes, flavors, onDeleted, onPatch,
 }: {
   pid: string
   scope: CloudScope | undefined
@@ -1403,6 +1463,7 @@ function ClusterDetail({
   variantsForVersion: (version: string) => string[]
   // The provider's pinned platform (chart) version; "" = unknown, no offer shown.
   platformVersion: string
+  blockVolumes?: BlockVolumes
   flavors: FlavorOption[]
   onDeleted: () => void
   // Optimistically applies a partial data.cluster patch to the cached row (and this sheet's
@@ -1459,14 +1520,14 @@ function ClusterDetail({
       },
     ]
     for (const g of groups) {
-      const desired = g.autoscale ? Number(g.min ?? 1) : Number(g.count ?? g.replicas ?? 1)
+      const desired = g.autoscale ? Number(g.replicas ?? g.min ?? 1) : Number(g.count ?? g.replicas ?? 1)
       const ready = Number(g.ready_replicas ?? 0)
       const phase = String(g.phase ?? "")
       const p = groupProgress(g)
       const settled = phase === "Running" && ready >= desired && !p
       // With a reason from the sync, say it; a sync that cannot read the machines keeps the old line.
       const why = p
-        ? `${(p.machines ?? 0) > 1 ? `${p.machines} machines: ` : ""}${progressText(p)} (${sinceText(p.since)})`
+        ? `${(p.machines ?? 0) > 1 ? `${p.machines} machines: ` : ""}${progressText(p, g.autoscale === true)} (${sinceText(p.since)})`
         : "building VMs, joining the cluster"
       steps.push({
         label: `Node group “${(g.name as string) || "?"}”`,
@@ -1504,8 +1565,21 @@ function ClusterDetail({
   // The worker to replace, and whether the server said it is the last Ready node of its group (then it asks again).
   const [replaceOf, setReplaceOf] = useState<{ name: string; lastReady: boolean } | null>(null)
   const [editOpen, setEditOpen] = useState(false)
+  // The editor offers an autoscaled group's live count when autoscaling is switched off, and a count read long ago would
+  // remove the nodes added since: read the cluster again first.
+  const qc = useQueryClient()
+  const [reading, setReading] = useState(false)
+  const openEdit = async () => {
+    if (groups.some((g) => g.autoscale)) {
+      setReading(true)
+      await qc.refetchQueries({ queryKey: ["cloud", pid, "KUBERNETES_CLUSTER"] })
+      setReading(false)
+    }
+    setEditOpen(true)
+  }
   const [oidcEditOpen, setOidcEditOpen] = useState(false)
   const [addonsOpen, setAddonsOpen] = useState(false)
+  const [blockOpen, setBlockOpen] = useState(false)
   // Prefill from the synced picks, menu keys only; a cluster created before the addons menu
   // existed starts on the defaults (which mirror the chart's own).
   const [addonsDraft, setAddonsDraft] = useState<Record<string, boolean>>(() => {
@@ -1647,7 +1721,7 @@ function ClusterDetail({
             <Button size="sm" variant="outline" onClick={() => setUpgradeOpen(true)}>
               Upgrade
             </Button>
-            <Button size="sm" variant="outline" onClick={() => setEditOpen(true)}>
+            <Button size="sm" variant="outline" onClick={() => void openEdit()} disabled={reading}>
               Edit node groups
             </Button>
             <Button size="sm" variant="outline" onClick={() => setOidcEditOpen(true)}>
@@ -1752,19 +1826,27 @@ function ClusterDetail({
 
           {/* Why a PersistentVolumeClaim can sit Pending: what storage this cluster was given. */}
           {Array.isArray(c.storage_classes) && (
-            (c.storage_classes as string[]).length === 0 && !c.rwx ? (
-              <div className="border border-warning/40 bg-warning/5 p-4 text-sm">
-                <div className="font-medium">No storage in this cluster</div>
-                <p className="text-muted-foreground">
-                  The cluster has no StorageClass, so a PersistentVolumeClaim stays Pending. Your platform operator
-                  decides whether Kubernetes clusters get storage.
-                </p>
+            (c.storage_classes as string[]).length === 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 border border-warning/40 bg-warning/5 p-4 text-sm" data-testid="k8s-no-block-volumes">
+                <div className="min-w-0 flex-1 basis-64">
+                  <div className="font-medium">{c.rwx ? "No block volumes in this cluster" : "No storage in this cluster"}</div>
+                  <p className="text-muted-foreground">
+                    {c.rwx
+                      ? "Its only storage is a NAS share (ReadWriteMany). "
+                      : "The cluster has no StorageClass, so a PersistentVolumeClaim stays Pending. "}
+                    {blockVolumes?.existing
+                      ? "This location has block volumes: turning them on checks whether this cluster can use them."
+                      : blockVolumes?.message ?? "Your platform operator decides whether Kubernetes clusters get block volumes."}
+                  </p>
+                  {blockVolumes?.existing && busy ? <p className="text-muted-foreground">Wait until the platform has finished its current work on the cluster.</p> : null}
+                </div>
+                {blockVolumes?.existing ? (
+                  <Button size="sm" variant="outline" disabled={busy} onClick={() => setBlockOpen(true)}>Turn on block volumes</Button>
+                ) : null}
               </div>
             ) : (
               <p className="text-xs text-muted-foreground">
-                Storage: {(c.storage_classes as string[]).length > 0
-                  ? <>StorageClass <span className="font-mono">{(c.storage_classes as string[]).join(", ")}</span> (ReadWriteOnce)</>
-                  : "no block StorageClass"}
+                Storage: StorageClass <span className="font-mono">{(c.storage_classes as string[]).join(", ")}</span> (ReadWriteOnce)
                 {c.rwx ? " · ReadWriteMany from a NAS share" : " · no ReadWriteMany: a RWX claim stays Pending"}
               </p>
             )
@@ -1822,7 +1904,7 @@ function ClusterDetail({
                         {groupProgress(g) ? (
                           <span className="flex flex-col items-start gap-1">
                             {groupProgress(g)?.attention ? <AttentionBadge /> : null}
-                            <span className="text-muted-foreground">{progressText(groupProgress(g))}</span>
+                            <span className="text-muted-foreground">{progressText(groupProgress(g), g.autoscale === true)}</span>
                             {/* The machines that need attention, by name: a worker that never joined may have no row
                                 in the instance list below (it is built from the project's synced servers). */}
                             {(groupProgress(g)?.machineNames ?? []).map((name) => (
@@ -2088,6 +2170,20 @@ function ClusterDetail({
           </DialogContent>
         </Dialog>
 
+        {blockOpen && (
+          <BlockVolumesDialog
+            name={name}
+            onClose={() => setBlockOpen(false)}
+            onEnable={async (makeDefault) => {
+              const d = await act("ENABLE_BLOCK_VOLUMES", { makeDefault })
+              const classes = (d?.result?.storageClasses as string[] | undefined) ?? []
+              toast.success(`Block volumes are being added: StorageClass ${classes.join(", ")}`)
+              onPatch({ storage_classes: classes })
+              setBlockOpen(false)
+            }}
+          />
+        )}
+
         {/* Edit node groups: prefilled rows → SET_NODE_GROUPS */}
         {editOpen && (
           <EditNodeGroupsDialog
@@ -2119,6 +2215,44 @@ function ClusterDetail({
           />
         )}
     </>
+  )
+}
+
+// Turning block volumes on. A cluster that has a default StorageClass already is refused first, in a text that names both
+// classes and asks for makeDefault: the dialog shows it, and the second press confirms the change.
+function BlockVolumesDialog({ name, onClose, onEnable }: {
+  name: string
+  onClose: () => void
+  onEnable: (makeDefault: boolean) => Promise<void>
+}) {
+  const [change, setChange] = useState("")
+  const enable = useMutation({
+    mutationFn: () => onEnable(!!change),
+    onError: (e: Error) => {
+      if (e.message.includes("makeDefault")) setChange(e.message.replace(/ *Send makeDefault.*$/, ""))
+    },
+  })
+  const refused = enable.isError && !enable.error.message.includes("makeDefault")
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Turn on block volumes for {name}</DialogTitle>
+          <DialogDescription>
+            Adds the storage add-on with a StorageClass for ReadWriteOnce volumes. Each volume your claims make is billed
+            like a volume of the project until it is deleted. No node is replaced.
+          </DialogDescription>
+        </DialogHeader>
+        {change ? <p role="alert" className="border border-warning/40 bg-warning/5 p-3 text-sm">{change}</p> : null}
+        {refused ? <p role="alert" className="text-sm text-destructive">{enable.error.message}</p> : null}
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>Cancel</Button>
+          <Button onClick={() => enable.mutate()} disabled={enable.isPending}>
+            {enable.isPending ? "Working…" : change ? "Turn on and change the default" : "Turn on"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -2178,12 +2312,27 @@ function EditNodeGroupsDialog({
   const [pending, setPending] = useState(false)
   const valid = groups.length > 0 && groups.every(groupValid)
   // A group scaled below the number of hosts it runs on loses every worker on at least one of
-  // them, and a volume on a host's local storage cannot follow its pod to another host.
+  // them, and a volume on a host's local storage cannot follow its pod to another host. An
+  // autoscaled group can go down to its minimum; one whose limits are as they were is not news.
   const emptied = groups.filter((g) => {
-    const was = initial.find((x) => x.name === g.name)?.hostsInUse ?? 0
-    const now = Number(g.count)
-    return was > 1 && Number.isFinite(now) && now >= 1 && now < was
+    const before = initial.find((x) => x.name === g.name)
+    const was = before?.hostsInUse ?? 0
+    const now = Number(g.autoscale ? g.min : g.count)
+    const same = g.autoscale && before?.autoscale && g.min === before.min && g.max === before.max
+    return was > 1 && !same && Number.isFinite(now) && now >= 1 && now < was && !limitsProblem(g)
   })
+  const hostsText = (g: NodeGroupRow) => {
+    const before = initial.find((x) => x.name === g.name)
+    const was = before?.hostsInUse ?? 0
+    const runs = `Node group “${g.name}” runs on ${before?.autoscale ? "up to " : ""}${was} hosts.`
+    if (!g.autoscale) {
+      return `${runs} With ${g.count} ${Number(g.count) === 1 ? "node" : "nodes"}, every worker on at least one host is removed. A volume on that host's local storage stays there, and a pod that uses it cannot start on another host.`
+    }
+    const low = `${runs} With a minimum of ${g.min}, the last worker on a host can be removed when no running pod needs it. A volume on that host's local storage stays there`
+    return Number(g.max) < was
+      ? `${low}, and with a maximum of ${g.max} at least one host may get no worker again: a pod that uses such a volume then cannot start. Set both to ${was} or more if your pods keep volumes on every host.`
+      : `${low}, and a pod that uses it waits until a worker was added on that host again.`
+  }
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
@@ -2197,9 +2346,7 @@ function EditNodeGroupsDialog({
         <NodeGroupsEditor groups={groups} setGroups={setGroups} flavors={flavors} variants={variants} />
         {emptied.map((g) => (
           <p key={g.name} role="alert" className="border border-warning/50 bg-warning/5 p-3 text-sm">
-            Node group “{g.name}” runs on {initial.find((x) => x.name === g.name)?.hostsInUse} hosts. With {g.count}{" "}
-            {Number(g.count) === 1 ? "node" : "nodes"}, every worker on at least one host is removed. A volume on that
-            host's local storage stays there, and a pod that uses it cannot start on another host.
+            {hostsText(g)}
           </p>
         ))}
         <DialogFooter>

@@ -1,6 +1,7 @@
 package dbaas
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -51,6 +52,7 @@ func (p *DatabaseSyncProvider) List(ctx context.Context) ([]cloud.CloudResource,
 	}
 	ns := NamespaceFor(p.projectID)
 	var pods []map[string]any // the namespace's, read when the first database is not ready
+	var waits map[string]any  // smartShutdownTimeout by Cluster, read when the first database is on CloudNativePG
 	out := make([]cloud.CloudResource, 0, len(apps))
 	for _, app := range apps {
 		id := digStr(app, "metadata", "name")
@@ -90,6 +92,20 @@ func (p *DatabaseSyncProvider) List(ctx context.Context) ([]cloud.CloudResource,
 			}
 			if msg := unschedulable(pods, PodNamePrefixFor(engine, id)); msg != "" {
 				d["status_message"] = msg
+			}
+		}
+		// How long a planned restart waits for open connections: the live value, because a platform upgrade sets it
+		// without a new chart. Best effort, once per project: absent means not known, and the console says 180.
+		if engine == EnginePostgreSQL || engine == EngineFerretDB {
+			if waits == nil {
+				waits = map[string]any{}
+				clusters, _ := s.api.ListCRs(ctx, "postgresql.cnpg.io", "v1", "clusters", ns, "")
+				for _, c := range clusters {
+					waits[digStr(c, "metadata", "name")] = dig(c, "spec", "smartShutdownTimeout")
+				}
+			}
+			if v := cmp.Or(waits[id], waits[id+"-pg"]); v != nil { // ferretdb's Cluster is <id>-pg
+				data["database"].(map[string]any)["shutdown_wait_seconds"] = v
 			}
 		}
 		out = append(out, cloud.CloudResource{
@@ -235,6 +251,11 @@ func databaseData(app map[string]any, source *databaseSource) map[string]any {
 			d[key] = n
 		}
 	}
+	if source.svc != nil {
+		if notice := postgresNotice(app, source.svc.cfg.ChartVersion); notice != "" {
+			d["notice"] = notice
+		}
+	}
 	if sc := digStr(values, "storage", "storageClassName"); sc != "" {
 		d["storage_class"] = sc
 	}
@@ -261,6 +282,9 @@ func (src *databaseSource) backupData(app, values map[string]any) map[string]any
 	b, hasBlock := values["backup"].(map[string]any)
 	annotations, _ := dig(app, "metadata", "annotations").(map[string]any)
 	_, marked := annotations[backupPolicyAnnotation] // even a null or unknown marker is not legacy
+	if !marked && !hasBlock && !Capabilities[digStr(values, "engine")]["BACKUP"] {
+		return nil // an engine without backups has no policy to lose, also beside a platform store
+	}
 	if !marked && (src.svc == nil || !src.svc.cfg.Backup.PlatformManaged) {
 		if !hasBlock {
 			return nil
@@ -275,7 +299,7 @@ func (src *databaseSource) backupData(app, values map[string]any) map[string]any
 		return block
 	}
 
-	// Both the restore picker and dbaasSourceForRestore check enabled. Preserve
+	// Both the restore picker and the create handler check enabled. Preserve
 	// a valid window for display, but never offer an ambiguous restore source.
 	block := map[string]any{"policy": backupUnavailable, "enabled": false}
 	if days, err := PlatformRetentionDays(b["retentionDays"]); err == nil {

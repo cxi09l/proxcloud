@@ -9,8 +9,10 @@ package project
 // the rows it stood for are written. One whose create died with its pod runs out by itself (ExpiresAt). A create that
 // answered 202 holds it until its job ends, as long as its row may be pending (cloud_server_job_pve.go).
 //
-// Every other check of the same quota (a volume, a resize, a cluster) reads the reservations too, without taking the
-// lock: it sees a building server, and is itself still check-then-act.
+// A cluster's create and node group edit hold theirs the same way (kamajiHoldQuota), and a cluster's own volume is
+// checked and registered under the same lock (CSIDiskQuota). Every other check of the same quota (a volume, a resize)
+// reads the reservations too, without taking the lock: it sees a building server, and is itself still check-then-act.
+// A public address is checked and taken in one step (pveTakePublicIP).
 
 import (
 	"context"
@@ -28,7 +30,8 @@ import (
 	"github.com/mutex-solutions/proxcloud/pkg/httpx"
 )
 
-// PVEReservation is one building server's hold on its project's quota (collection pveQuotaReservation).
+// PVEReservation is one hold on a project's quota (collection pveQuotaReservation): a building server's, or what an edit
+// adds to a cluster's node groups until its values are written (kamajiHoldQuota).
 type PVEReservation struct {
 	ID        string `json:"id"`
 	ServiceID string `json:"serviceId"`
@@ -40,9 +43,13 @@ type PVEReservation struct {
 	GPUModel  string `json:"gpuModel,omitempty"` // normalized alias
 	GPUCount  int    `json:"gpuCount,omitempty"`
 	// GPUMappings are the PCI mappings the create picked: no other create of the provider picks them meanwhile.
-	GPUMappings []string  `json:"gpuMappings,omitempty"`
-	CreatedAt   time.Time `json:"createdAt"`
-	ExpiresAt   time.Time `json:"expiresAt"`
+	GPUMappings []string `json:"gpuMappings,omitempty"`
+	// Node is where a building server was placed: every later placement counts it there (pveQueuedServers).
+	Node string `json:"node,omitempty"`
+	// Holder names what the platform builds the server for (a load balancer's id), "" for a tenant's server.
+	Holder    string    `json:"holder,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+	ExpiresAt time.Time `json:"expiresAt"`
 }
 
 // pveReservationTTL outlives any create and its rollback (pve.BuildingGrace is the same reasoning for the VM).
@@ -86,6 +93,12 @@ func (r *PVEReservationRepo) release(ctx context.Context, id string) {
 	}
 }
 
+// dropHolder drops what the builds for holder left held. The caller knows that none of them is still at work.
+func (r *PVEReservationRepo) dropHolder(ctx context.Context, svcID, projectID, holder string) error {
+	_, err := r.col.DeleteMany(ctx, pgdoc.M{"serviceId": svcID, "projectId": projectID, "holder": holder})
+	return err
+}
+
 // reserved is what the project's building servers hold on the provider, as usage.
 func (h *Handler) pveReserved(ctx context.Context, projectID, svcID string) (pveQuotaDemand, map[string]int, error) {
 	gpus := map[string]int{}
@@ -110,7 +123,12 @@ func pveQuotaLock(svcID, projectID string) string { return "pve-quota:" + svcID 
 
 // reservePVEServer is the quota gate of a server create: the resource quota and the GPU quota, checked and held in
 // one step per project. release gives the hold back; call it once the server's rows are written, or the create failed.
-func (h *Handler) reservePVEServer(ctx context.Context, proj *Project, es *externalservice.ExternalService, d pveQuotaDemand, gpuModel string, gpuCount int) (id string, release func(), herr *httpx.HTTPError) {
+//
+// holder is the load balancer the server is built for, "" for a tenant's create. The platform tries such a build again
+// by itself, so a holder has one reservation: a new attempt takes the place of the one before, whose process died with
+// it. Without that, the attempts of a build that ends its process added up until they filled the project's quota (issue
+// #1195). The one before is never a build still at work: one runs at a time per balancer (lbBuildLock).
+func (h *Handler) reservePVEServer(ctx context.Context, proj *Project, es *externalservice.ExternalService, d pveQuotaDemand, gpuModel string, gpuCount int, holder string) (id string, release func(), herr *httpx.HTTPError) {
 	check := func(ctx context.Context) *httpx.HTTPError {
 		if gpuCount > 0 {
 			if err := h.checkPVEGPUQuota(ctx, proj, es, gpuModel, gpuCount, nil); err != nil {
@@ -119,6 +137,11 @@ func (h *Handler) reservePVEServer(ctx context.Context, proj *Project, es *exter
 		}
 		return h.enforcePVEQuota(ctx, proj, es, d)
 	}
+	return h.holdPVEQuota(ctx, proj, es, d, gpuModel, gpuCount, holder, check)
+}
+
+// holdPVEQuota runs check and records d as held, in one step per project (reservePVEServer).
+func (h *Handler) holdPVEQuota(ctx context.Context, proj *Project, es *externalservice.ExternalService, d pveQuotaDemand, gpuModel string, gpuCount int, holder string, check func(context.Context) *httpx.HTTPError) (id string, release func(), herr *httpx.HTTPError) {
 	if h.pveReservations == nil {
 		return "", func() {}, check(ctx)
 	}
@@ -126,19 +149,25 @@ func (h *Handler) reservePVEServer(ctx context.Context, proj *Project, es *exter
 	res := PVEReservation{
 		ID: pgdoc.NewID(), ServiceID: es.ID, ProjectID: proj.ID,
 		VCPUs: d.VCPUs, RAMMb: d.RAMMb, DiskGb: d.DiskGb, Servers: d.Servers,
-		CreatedAt: now, ExpiresAt: now.Add(pveReservationTTL()),
+		Holder: holder, CreatedAt: now, ExpiresAt: now.Add(pveReservationTTL()),
 	}
 	if gpuCount > 0 {
 		res.GPUModel, res.GPUCount = cloud.NormalizeGPUAlias(gpuModel), gpuCount
 	}
 	// The tables have to exist before the transaction: a statement that meets a missing one aborts it, where the
-	// same statement outside a transaction creates it: the reservations, and one read of the rows. Until that has
+	// same statement outside a transaction creates it: the reservations, the providers with autoscaled clusters, and one read of the rows and of the volumes. Until that has
 	// worked once in this process, every create tries it: one that failed (the database away for a moment, a create
 	// whose client left) must not leave the tables missing and every later create of the pod answering 503.
 	if !h.pveReservations.ready.Load() {
 		err := h.pveReservations.col.Ensure(ctx)
 		if err == nil {
+			err = kamajiScaled(h.cloud.DB()).Ensure(ctx)
+		}
+		if err == nil {
 			_, err = h.cloud.FindAllByProjectID(ctx, proj.ID)
+		}
+		if err == nil && h.csiGW != nil && h.csiGW.Reg != nil {
+			_, err = h.csiGW.Reg.ProjectBytes(ctx, proj.ID, es.ID)
 		}
 		if err != nil {
 			slog.Warn("pve quota: create the reservation table", "err", err)
@@ -150,6 +179,11 @@ func (h *Handler) reservePVEServer(ctx context.Context, proj *Project, es *exter
 	err := db.WithTx(ctx, func(tc context.Context) error {
 		if err := db.LockXact(tc, pveQuotaLock(es.ID, proj.ID)); err != nil {
 			return err
+		}
+		if holder != "" {
+			if err := h.pveReservations.dropHolder(tc, es.ID, proj.ID, holder); err != nil {
+				return err
+			}
 		}
 		// Read in this transaction (read committed): each statement sees what the creates before this one committed
 		// while it waited for the lock, and no second connection is needed while the lock is held.
@@ -167,6 +201,40 @@ func (h *Handler) reservePVEServer(ctx context.Context, proj *Project, es *exter
 		return "", nil, herr
 	}
 	return res.ID, func() { h.pveReservations.release(ctx, res.ID) }, nil
+}
+
+// pvePlaced records on a create's reservation the node it was placed on, before the place lock is released.
+func (h *Handler) pvePlaced(ctx context.Context, reservationID, node string) error {
+	if h.pveReservations == nil || reservationID == "" {
+		return nil
+	}
+	_, err := h.pveReservations.col.SetByID(ctx, reservationID, pgdoc.M{"node": node}, nil)
+	return err
+}
+
+// addressOverQuota is the floatingIps quota's refusal, told apart from a pool that has no address.
+type addressOverQuota struct{ *httpx.HTTPError }
+
+func (e *addressOverQuota) Unwrap() error { return e.HTTPError }
+
+// pveTakePublicIP takes one more address of pn for owner's public NIC, if the project's floatingIps quota has room for
+// it. allocate is PublicIPRepo's Allocate or AllocateBeforeRow. The check and the allocation are one step per project:
+// two clusters' first Services, or a server's attach beside one, would each see the same room.
+func (h *Handler) pveTakePublicIP(ctx context.Context, proj *Project, es *externalservice.ExternalService, owner string, pn *externalservice.PVEPublicNetwork,
+	allocate func(ctx context.Context, serviceID, projectID, serverID, nic string, pn externalservice.PVEPublicNetwork) (*PublicIP, error)) (ip *PublicIP, err error) {
+	var refused *httpx.HTTPError
+	_, err = h.cloud.DB().WithAdvisoryLock(ctx, "pve-floating-ips:"+es.ID+":"+proj.ID, false, func() error {
+		if refused = h.enforcePVEQuota(ctx, proj, es, pveQuotaDemand{FloatingIPs: 1}); refused != nil {
+			return nil
+		}
+		var err error
+		ip, err = allocate(ctx, es.ID, proj.ID, owner, publicNIC, *pn)
+		return err
+	})
+	if refused != nil {
+		return nil, &addressOverQuota{refused}
+	}
+	return ip, err
 }
 
 // reservePVEGPUSlots picks the PCI mappings of a create on node and records them on its reservation, one create of
@@ -211,11 +279,11 @@ func (h *Handler) checkPVEGPUQuota(ctx context.Context, proj *Project, es *exter
 	if !limited {
 		return nil
 	}
-	usage, err := h.cloud.GPUUsageByProject(ctx, proj.ID)
+	_, building, err := h.pveReserved(ctx, proj.ID, es.ID) // before the rows, as in pveHeldAndRows
 	if err != nil {
 		return errQuotaUsageUnavailable()
 	}
-	_, building, err := h.pveReserved(ctx, proj.ID, es.ID)
+	usage, err := h.cloud.GPUUsageByProject(ctx, proj.ID)
 	if err != nil {
 		return errQuotaUsageUnavailable()
 	}

@@ -132,6 +132,9 @@ func (k *dbKube) GetService(_ context.Context, _, name string) (map[string]any, 
 func (k *dbKube) ListPods(context.Context, string, string) ([]map[string]any, error) {
 	return nil, nil
 }
+func (k *dbKube) ListCRs(context.Context, string, string, string, string, string) ([]map[string]any, error) {
+	return nil, errors.New("the Clusters cannot be read") // best effort: no row may be lost for it
+}
 
 // change edits the cluster as its operators and ArgoCD would, behind the portal's back, and forgets what was asked.
 func (k *dbKube) change(f func()) {
@@ -139,6 +142,19 @@ func (k *dbKube) change(f func()) {
 	defer k.mu.Unlock()
 	f()
 	k.asked = 0
+}
+
+// synced makes one Application look as the API server and ArgoCD leave it: stored, compared and applied.
+func (k *dbKube) synced(id string) {
+	k.change(func() {
+		app := k.apps[id]
+		meta := app["metadata"].(map[string]any)
+		meta["uid"], meta["resourceVersion"] = "fixture-uid", "opaque"
+		spec := app["spec"].(map[string]any)
+		app["status"] = map[string]any{"health": map[string]any{"status": "Degraded"}, "sync": map[string]any{
+			"status": "Synced", "comparedTo": map[string]any{"source": spec["source"], "destination": spec["destination"]},
+		}}
+	})
 }
 func (k *dbKube) askedNow() int {
 	k.mu.Lock()
@@ -159,6 +175,12 @@ type dbResource struct {
 // project routes. call makes a request as the project's owner, who owns project p2 on the same services too.
 func dbRig(t *testing.T, services ...string) (call func(method, path, body string) (int, string), kubes map[string]*dbKube, rows *cloud.Repo) {
 	t.Helper()
+	request, kubes, rows := dbRigInRegions(t, nil, services...)
+	return func(method, path, body string) (int, string) { return request(method, path, body, "") }, kubes, rows
+}
+
+func dbRigInRegions(t *testing.T, regions map[string]string, services ...string) (call func(method, path, body, region string) (int, string), kubes map[string]*dbKube, rows *cloud.Repo) {
+	t.Helper()
 	db := freshPG(t)
 	kubes = map[string]*dbKube{}
 	orgRepo, billingRepo, users := org.NewRepo(db), billing.NewRepo(db), user.NewRepo(db)
@@ -175,10 +197,14 @@ func dbRig(t *testing.T, services ...string) (call func(method, path, body strin
 	const owner = "owner-sub"
 	var attached []any
 	for _, id := range services {
+		region := regions[id]
+		if region == "" {
+			region = "r1"
+		}
 		kubes[id] = &dbKube{apps: map[string]map[string]any{}}
-		attached = append(attached, pgdoc.M{"serviceId": id, "provider": "dbaas", "region": "r1"})
+		attached = append(attached, pgdoc.M{"serviceId": id, "provider": "dbaas", "region": region})
 		mustInsert(t, db, "externalService", pgdoc.M{"_id": id, "name": id, "type": externalservice.TypeCloud, "status": externalservice.StatusPublic,
-			"config": pgdoc.M{"provider": "dbaas", "region": "r1", "argocd": pgdoc.M{"namespace": "argocd", "chartVersion": "0.1.0"},
+			"config": pgdoc.M{"provider": "dbaas", "region": region, "argocd": pgdoc.M{"namespace": "argocd", "chartVersion": "0.1.0"},
 				"database": pgdoc.M{"engines": pgdoc.M{"postgresql": pgdoc.M{"versions": []any{"18"}, "replicas": []any{1}}}}}})
 	}
 	for coll, d := range map[string]pgdoc.M{
@@ -192,8 +218,11 @@ func dbRig(t *testing.T, services ...string) (call func(method, path, body strin
 		mustInsert(t, db, "project", pgdoc.M{"_id": id, "name": id, "status": project.StatusEnabled, "organizationId": "o1",
 			"memberships": []pgdoc.M{{"sub": owner, "role": project.RoleOwner}}, "services": attached})
 	}
-	call = func(method, path, body string) (int, string) {
+	call = func(method, path, body, region string) (int, string) {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if region != "" {
+			req.Header.Set("X-Region-Id", region)
+		}
 		req = req.WithContext(httpx.WithRC(req.Context(), &httpx.RequestContext{Sub: owner}))
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)

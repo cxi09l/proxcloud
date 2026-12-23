@@ -40,7 +40,7 @@ Your users create VMs, networks, Kubernetes clusters and databases themselves. Y
 | Compute | VMs from Debian and Ubuntu templates (CachyOS builds too, without runtime acceptance yet), flavors, project quotas, GPU flavors through Proxmox PCI resource mappings, server backups |
 | Networking | Private networks per project, security groups, public IPs, load balancers (a high-availability pair of HAProxy appliances by default, or one VM with `ha: false`; TCP, HTTP, TLS and HTTPS listeners, and UDP on a pair only), DNS zones through PowerDNS |
 | Storage | Volumes on local ZFS, TrueNAS or Ceph; S3 buckets on RustFS or Ceph RGW; NFS and SMB file shares on TrueNAS |
-| [Managed Kubernetes](docs/managed-k8s.md) | Control planes on Kamaji, workers as Proxmox VMs through Cluster API, Cilium and MetalLB, block volumes through a CSI gateway that keeps Proxmox credentials out of the tenant cluster. No autoscaling or GPU node groups yet |
+| [Managed Kubernetes](docs/managed-k8s.md) | Control planes on Kamaji, workers as Proxmox VMs through Cluster API, Cilium and MetalLB, block volumes through a CSI gateway that keeps Proxmox credentials out of the tenant cluster (its listener is set up with managed services). Node groups can autoscale between a minimum and a maximum (not run on a lab yet). No GPU node groups yet |
 | [Managed databases](docs/managed-dbaas.md) | PostgreSQL 17 and 18 through CloudNativePG on the managed-services platform. MySQL, MariaDB, OpenSearch, Kafka and Valkey (beta) need a [database cluster](deploy/dbaas-cluster/README.md) where you install their operators yourself; FerretDB runs there over a CloudNativePG backend, with no operator of its own |
 | [Sandboxes](docs/managed-sandbox.md) | Short-lived containers for untrusted code under gVisor, with an [E2B-compatible API](docs/e2b-compat.md) and custom templates. Off by default |
 | [Functions](docs/managed-functions.md) | Your container image behind a stable internal HTTPS URL, run under gVisor. Off by default; read the limits [below](#before-you-go-live) |
@@ -150,6 +150,7 @@ sign-in. The managed services run on Kubernetes clusters that the platform build
 | [Onboarding](docs/onboarding.md) | One Proxmox node to the first customer workloads, chapter by chapter |
 | [Onboarding with an agent](docs/onboarding-with-an-agent.md) | The same path driven by an agent through the API and MCP tools |
 | [Configuration](docs/configuration.md) | The main configuration reference: `application.yml` keys and the environment variables that override them |
+| [Update check](docs/update-check.md) | The daily question for a newer version, which lets the project count installations: every field, and how to turn it off |
 | [Development](docs/development.md) | Building, running the stack locally and the edit/run loop |
 | [All docs](docs/README.md) | The full index |
 
@@ -177,8 +178,6 @@ Proxmox is a trademark of Proxmox Server Solutions GmbH. ProxCloud is an indepen
 
 If ProxCloud is useful to you, **star the repository**, and **watch its releases** (Watch → Custom → Releases)
 to hear when a new version ships.
-
-[![Star history chart](https://api.star-history.com/svg?repos=mutex-solutions/proxcloud&type=Date)](https://star-history.com/#mutex-solutions/proxcloud&Date)
 
 ## License
 

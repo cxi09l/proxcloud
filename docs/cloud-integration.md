@@ -156,7 +156,8 @@ The shape is documented in the header of `proxmox.go`:
       "platformBlockedCidrs": [],                        // written by ProxCloud, not by you: the entries of blockedCidrs a save of the managed-services installation added (managed-services.md)
       "sandboxCidrs": ["198.51.100.0/24"],               // sandbox cluster workers: fenced off tenants and the blocked networks, both ways
       "isolation": "shared",                             // or "evpn-per-project"
-      "evpnController": "proxcloud"
+      "evpnController": "proxcloud",
+      "applyGuard": "on"                                 // "off": apply SDN also where it removes a leg added to a node by hand, or activates an edit nobody applied
     },
     "sandbox": {                                         // the sandbox workers' VM firewall, applied by the sync; secret.sandboxKubeconfig
       "pool": "proxcloud-sandbox", "nodes": ["198.51.100.10-198.51.100.29"],
@@ -183,6 +184,7 @@ The shape is documented in the header of `proxmox.go`:
     "templates": {},                                     // optional pins or overlays on the discovered OS templates
     "gpus": {},                                          // {mappingId: {"alias": "nvidia-4090"}}
     "overcommit": {"cpu": 4},
+    "reservedPlatformMemory": {"pve1": 16384},           // MiB per node held for the platform's autoscaled groups; written by a platform run only, a save keeps it
     "metrics": {"source": "none"},
     "metadata": {                                        // server seeds, all optional (see "Server seeds")
       "url": "https://api.example.com",                  // the API as tenant vnets reach it; default its own base URL
@@ -221,7 +223,7 @@ Typed accessors used by the rest of the code:
 | Accessor | Config key | Meaning |
 |---|---|---|
 | `IsProxmox()` | `config.provider == "proxmox"` | provider kind |
-| `PVERegion()` | `config.region` | the cluster's region, else the first `regions` key |
+| `PVERegion()` | `config.region` | the cluster's region, else the first by name with `compute` enabled, or the first by name if `compute` is off everywhere |
 | `PVEConfig()` | `apiUrl`, `tokenId`, `fingerprint`, `insecureTls`, `secret.tokenSecret` | the `pve.Config` for `pve.NewService` |
 | `PVEPoolPrefix()` / `PoolFor(projectID)` | `poolPrefix` (default `pc-`) | the project's pool id |
 | `PVENetworkConfig()` | `network.*` | zones, public networks, `cidrPool`, isolation mode |
@@ -304,6 +306,11 @@ by sync and the charge loop.
   `console.go`) — project-scoped IaaS: ensure the project pool, create, delete,
   resize, power and rename servers, project templates, volumes (add, extend,
   detach, attach, retype, delete detached), GPU slot picking, VNC/serial console.
+  `PowerAction` answers once Proxmox accepted the task (its UPID) and returns it; a verb Proxmox refuses at once (not
+  running, node down, lock) is still an error there. `FollowPowerTask` waits for the task (and for an HA-managed VM to
+  reach the state) and maps a failed task to the tenant-facing fault: a timeout keeps the words the request gave
+  before ("Server … did not respond in time…"), a lock answers busy, any other failure a general message (never
+  Proxmox's own words, which may hold a path or a UPID).
 - **Networks** (`network.go`, `sdn.go`) — tenant vnets and subnets carved from
   `cidrPool`, the ownership alias, cluster firewall isolation rules, per-project
   EVPN zones, staged SDN changes plus apply (serialized platform-wide by the SDN apply
@@ -388,7 +395,9 @@ by sync and the charge loop.
   storage (minus headroom) and free GPU slots. Memory taken on a node is the
   larger of the configured memory of the running VMs the token may audit and the
   node's own used memory, plus the VMs that do not run (`CommittedMem`), so VMs
-  hidden from the token still take room; their vCPUs are not counted.
+  hidden from the token still take room; their vCPUs are not counted. On top come the memory kept for failovers and for
+  the platform's own node groups (`ReserveMem`), and the workers of Kubernetes clusters that have no VM yet, up to the
+  maximum of a group that autoscales ([managed-k8s.md, section 9](managed-k8s.md#9-how-a-cluster-lands-on-proxmox)).
 - **Storage capabilities** (`capability.go`, `volume.go`) — `DetectStorage`,
   `StorageHasRoom`, `TemplateShared`; see
   [Storage capabilities and placement](#storage-capabilities-and-placement).
@@ -565,6 +574,38 @@ the same key. `network-config` is rendered from `ipconfigN` and is absent for pl
 - **Reachability.** A URL seed needs a route from tenant vnets to `metadata.url` that `blockedCidrs` does
   not cover.
 
+### Server power actions
+
+`START`, `STOP`/`SHUTOFF`/`SHUTDOWN`, `REBOOT`/`SOFTREBOOT` and `HARDREBOOT` on a SERVER. `pve.Service.PowerAction`
+resolves the VM and sends the verb; the request answers `200` with the row as soon as Proxmox accepts the task (the
+UPID exists) instead of waiting for it (a soft stop takes up to 60 s for the guest, a soft reboot about as long when
+the guest does not react). What Proxmox refuses synchronously keeps its answer: `409` for a down host, a VM not
+running, a lock timeout ("got timeout"), or an error mapped by `pveVolumeErr`.
+
+- **Following the task.** `pveAction` clears the row's last power fault, refreshes it and queues `pve.server.power/v1`
+  (`cloud_server_power_job.go`, `ServerPowerRunner`, always on, 4 workers, key = the task's UPID). The runner calls
+  `pve.Service.FollowPowerTask`: it waits for the task (`WaitTask`; up to 5 minutes) and, for a Protected server, for
+  the VM to reach the state (`waitHAPower`). On success it refreshes the row (`pveRefreshServerRow`) so the row shows
+  the state the VM got to instead of waiting for the next sample. On a failed task it writes `data.server.fault.message`
+  on the row (`cloud.Repo.SetServerFault`, by id, only while the row still carries that task); the
+  provider's own exit status is logged (`pve power: task failed`), never shown (a path or UPID). A timeout keeps
+  the 409's words, a lock answers busy, anything else a general message. The job is never replayed (admin replay
+  answers `409`).
+- **A fault survives until the next accepted action.** `pve.CarryServerFault` copies `data.server.fault` from the
+  stored row into a fresh read of the VM; `pve.ServerSyncProvider.MergeCached` (the 15-minute sync),
+  `ServerSyncProvider.sampledData` (the per-minute sample) and `pve.KeepRowIdentity` (a refresh after an action or a
+  read of the server) call it. `pveAction` records the accepted task on the row (`cloud.Repo.SetPowerTask`,
+  `powerTask` = `pve.UPID.Digest`, the sha256 of the task's UPID: a UPID names the node and the PVE user, so the
+  tenant sees the digest, never the UPID) and clears the fault (`pve.ClearServerFault`) once `PowerAction` did not
+  refuse (a no-op unsets it). A job writes its fault and refreshes the row only while `powerTask` still equals its
+  own task's digest, so a task of an earlier action that ends after a newer action went through cannot land on the
+  row. When recording the task fails (the database away), the request follows the task itself instead of queuing a
+  job: a job would find the row without its task and drop its fault as stale.
+- **No job store (tools, tests).** The request follows the task itself; a timeout still answers `409` as before
+  (`SetServerPowerJobs(nil)` leaves this synchronous path).
+- **Outcome unknown.** A task whose end cannot be read for 20 minutes writes "The outcome of the power action is not
+  known. Check the server's state; it updates at the next sync"; the sync puts the row in the real state next.
+
 ### Server actions beyond power
 
 - **Set password** (`SET_PASSWORD {password, username?}`): the guest agent's `set-user-password`, for
@@ -625,9 +666,11 @@ the same key. `network-config` is rendered from `ipconfigN` and is absent for pl
   found (the proxy closes the browser's side when Proxmox closes its side); not tried on a lab.
 - **Backup id**: `CREATE_BACKUP` answers `{id}`, the new archive's volid, from v0.8.2. vzdump reports none, so it is
   the newest archive of this server and project on the store after the task; before, the id was empty.
-- **Backups** (`LIST_/CREATE_/RESTORE_/DELETE_BACKUP {id}`, offered when `config.backupStorage` names a shared store
-  with `backup` content: NFS, CephFS or PBS; where it is absent, `LIST_BACKUPS` answers an empty list and the other
-  three actions `409`): vzdump in snapshot mode, zstd, with the store's retention left out so it
+- **Backups** (`LIST_BACKUPS`, `CREATE_BACKUP`, `RESTORE_BACKUP {id}`, `DELETE_BACKUP {id}`): the console offers
+  creation only when `config.backupStorage` names a store last detected as shared, accepting `backup` content
+  (NFS, CephFS or PBS), and active on at least one node. Backups the console can list still have restore and delete
+  actions when creation is unavailable. With no store, `LIST_BACKUPS` answers an empty list and the other three
+  actions answer `409`. Creation runs vzdump in snapshot mode, zstd, with the store's retention left out so it
   cannot remove a tenant's archive. `notes-template` stamps each archive with the project, and every action lists the
   store and goes on only with an archive carrying this project's stamp, so a volid from elsewhere is 404. At most 7
   per server; 409 when the store lacks room for the server's provisioned disks plus `storageHeadroomPct`. Restore runs
@@ -716,6 +759,11 @@ point (`proxmox.go` header):
   too, with the node and the VM named: Proxmox stops every firewall update on that node. A rule of the product's
   groups that names an IP set that is gone is a warning only (Proxmox skips that rule). Nothing is refused or
   repaired by it ([api.md](api.md)).
+- Every SDN apply of the portal goes through `Service.ApplyAndWait`, which refuses it (`pve.ApplyRefused`,
+  `applyguard.go`) while a node has a leg on the platform bridge that was added by hand (looked for only where a node may
+  need one, `platformlife.Store.LegBridges`), a node or the SDN configuration has an edit that nobody applied, or a node
+  cannot be read; a caller asks `BeforeApply` before it stages anything. The services sync stores the answer as
+  `config.networkChanges` ([api.md](api.md)).
 - With `config.sandbox`, the sync puts every VM of that pool behind its own VM firewall (both policies DROP, address
   pinned, only its control plane, DNS, the other workers and the internet allowed) and takes the
   `proxcloud.io/unsecured` taint off a worker once that is in place:
@@ -740,6 +788,46 @@ point (`proxmox.go` header):
 
 Getting tenancy wrong over-bills a customer for resources that are not theirs,
 or worse, exposes them.
+
+#### Gateway MAC changes on simple zones
+
+On a tenant network in a `simple` zone, stopping one server can cut the other servers' outbound
+traffic on that vnet for about 45 seconds. In Proxmox VE 9.3.1 (`libpve-network-perl` 1.6.16,
+`ifupdown2` 3.3.0-1+pmx14), the hypervisor's SDN leaves the vnet bridge without a fixed MAC.
+When the port supplying the bridge's MAC leaves, the bridge can take a different MAC. Guests
+keep sending to the old gateway MAC until they refresh their neighbour entry.
+
+This applies to `simple` zones with or without DHCP. From reading the SDN code, EVPN pins the
+gateway MAC, and on VLAN the gateway is the site's router, so neither is expected to have this
+outage. Neither zone kind was tested in the drill.
+
+On install and upgrade, stage 60 tries the workaround on every Proxmox node in the `pve` inventory
+that it can reach with root privileges. `make add-node` does the same for the node it adds. The
+installer tries it when `network.kind` is `simple`, any SDN zone is already `simple` (even if it
+is not the default), or the installer cannot read the zone list. If a node is missing from the
+inventory, excluded by `--limit`, unreachable, or the installer cannot verify the setting, it
+prints a warning naming the node and continues. Proxmox SSH access is optional for this step.
+
+For a manual install, or on each node named in a warning, run the following as root:
+
+```sh
+printf '%s\n' 'net.ipv4.conf.all.arp_notify = 1' > /etc/sysctl.d/90-proxcloud-arp-notify.conf
+sysctl -p /etc/sysctl.d/90-proxcloud-arp-notify.conf
+sysctl -n net.ipv4.conf.all.arp_notify  # must print 1
+```
+
+The file persists the setting; you can load it without a reboot or a network reload. The kernel
+takes the maximum of `conf.all` and the interface value, so this covers existing and future vnets.
+The bridge MAC can still change. The node announces the gateway's new MAC with gratuitous ARP,
+and guests must accept the announcement. This is a node-wide setting: other IPv4 interfaces can
+also announce their addresses when they come up or their MAC changes.
+
+In a one-node drill, stopping the server whose port had been attached longest caused 38.5–46 s
+of lost outbound TCP connectivity without the setting. With it enabled at runtime, no loss was
+measured in two such stops (samples every 0.5 s, Ubuntu 24.04 and 26.04 guests, IP filter on).
+A packet capture showed the gateway announcement from the new MAC. Starts never changed the MAC
+in the drill, so the workaround was not exercised by a start. A reboot, a network reload with the
+setting on, and other guest operating systems were not tested.
 
 ### Project provisioning
 
@@ -1282,10 +1370,22 @@ rows **and** the reservations of the creates still building, and writes its own 
 job ends, after the server's rows are written or the build failed. A create that answered `202` holds it for as long
 as its row may stay pending (24 hours, `pve.PendingRowKeep`, set when the job is queued), so a create that waits in the
 queue, on a busy clone or for the next process keeps its quota and its GPU mappings; a dead job's is released by the
-dead-job pass. A reservation of a create that runs inside its request runs out by itself after 25 minutes. A GPU create also records the PCI mappings it picked, under a lock per provider, and no other create
+dead-job pass. A reservation of a create that runs inside its request runs out by itself after 25 minutes. So does
+one of a load balancer's appliance whose build ended with its process; the next attempt for that balancer takes its place
+(`holder`), so attempts do not add up. One build runs at a time per balancer (the lock `lb-build-<external id>`): a
+replace of the appliances answers 409 while the platform builds one, and so does a delete of the balancer; the release
+of a cluster's balancer is run again until the build or the replace has ended. An appliance whose `SERVER` row
+cannot be written is removed and its build fails; the quota would not count it. While it cannot be removed, its
+reservation stands, and goes with it when a later try removes it. A server's disk counts from its own row until its
+`VOLUME` rows are there (`pveUsageOf`): Proxmox lists a new server under its build name for some seconds, and its
+disks are read only after that. A GPU create also records the PCI mappings it picked, under a lock per provider, and no other create
 picks them meanwhile (`reservePVEGPUSlots`): the free devices are read off the VMs' configs, and a server that is
-still being cloned has none in its config yet. Every other check of the same quota (a volume, a resize, a restore, a
-cluster's node group) counts the reservations too, but is itself still a check followed by an act. The table is
+still being cloned has none in its config yet. A check reads the reservations first, then the rows, then what the project's
+clusters may grow into: a create that ends in between has its row by then. The server create of a project whose clusters
+may grow is checked later than any other: under the place lock, with the one read of the management clusters that its
+placement needs too, and that read is not made while the quota's lock is held. Every other check of the same quota (a volume, a resize, a restore, a
+cluster's node group) counts the reservations too, but is itself still a check followed by an act. A public address is
+checked against `floatingIps` and taken in one step per project (`pveTakePublicIP`). The table is
 created by the first create of each API pod, outside the transaction (a missing table aborts it); a create that could
 not create it (the database away for a moment) answers 503, and the next create tries again.
 
@@ -1310,7 +1410,8 @@ Actions on a server: `GET_PROTECTION`, `ENABLE_PROTECTION`, `DISABLE_PROTECTION`
 
 - **Availability.** The cluster needs quorum and three nodes, or two with a QDevice. Every disk must be on `zfspool`
   storage, or every disk on shared storage (RBD, NFS, shared LVM), not a mix. The VM must have no passthrough device, and
-  another node must have room for its memory, and for its disks on ZFS.
+  another node must have room for its memory, and for its disks on ZFS. Memory held for Kubernetes clusters and for the
+  platform's node groups is not room (`HeldMem`).
 - **Shared storage.** No job, no replica, `mode: shared` on the state, so it takes `Sys.Console` and not `VM.Replicate`. HA is
   added at enable and the state is `active` from there. Measured on RBD: back up on another node about 2.5 minutes after a
   hard power-off. A failover loses what the guest had not flushed, as a power cut does. Not billed: `server_protection` rates a
@@ -1328,16 +1429,25 @@ Actions on a server: `GET_PROTECTION`, `ENABLE_PROTECTION`, `DISABLE_PROTECTION`
   RPO = schedule + sync time. What was written after the last sync is lost.
 - **Node returns.** The VM stays where it is: equal priority in the rule, so no second interruption.
 - **Capacity.** The scheduler keeps each node's replicated VMs' memory free for them (`SchedReq.ReserveMem`).
-- **Billing.** `server_protection` with `size_gb` (replicated disks), from the first successful sync until disabled. The
-  start is when a read first saw that sync done (tag `pc-p-<unix>`), not PVE's `last_sync`, which is when that sync began.
-  A row with no stamp has no line. Any live replication job on a tenant VM counts, including one an operator made by hand.
+- **Billing.** `server_protection` with `size_gb` (replicated disks), from the first successful sync until disabled.
+  The server's row gets its start when a read first sees that sync done, also if the VM has no tag yet, and not from
+  PVE's `last_sync`, which is when that sync began. The portal then puts a start on the VM too (tag `pc-p-<unix>`,
+  which can be a little later); a server's row that has none yet takes it from there if it is less than an hour old.
+  The row keeps its start while the protection runs, whatever happens to the tag, and one seen again after its end
+  starts anew ([billing.md](billing.md#accrual-onto-the-bill-savechargingtobill--updatebillitems)). The full sync puts
+  tag and HA on the VM only for a sync that its row already shows, so HA can come one pass later. The one exception is
+  a job made by hand in the seconds after the pass has read the VM: HA is then on up to one pass before the bill line.
+  Any live replication job on a tenant VM counts, including one an operator made by hand.
 - **Operator migrate.** `POST /admin/service/{id}/server/{vmid}/migrate {target}`. Sends only the delta when a replica
   exists; PVE turns it into an HA request for a managed VM, and the route waits until the VM is on the target.
 - **After a failover**, the node the VM left keeps its cloud-init volume, because PVE regenerates that volume on start
   and does not replicate it. A later migrate back would abort on "volume already exists", so the route refuses with the
   `pvesm free` to run. Removing it from the API takes `Datastore.Allocate` on the storage, more than the platform token
   should hold.
-- **Power actions** on a managed VM return once the VM has reached the state, not when the HA request was accepted.
+- **Power actions** answer when Proxmox accepted the task, not when the HA request took effect; the durable job
+  `pve.server.power/v1` (`cloud_server_power_job.go`) follows the task, then waits for a managed VM to reach the state
+  (`waitHAPower`), and refreshes the row with the state the VM got to. A failed task is shown on the row as
+  `data.server.fault.message`.
 
 Limits: a volume on another storage cannot be attached to a protected server without breaking its job; rollback of a
 VM snapshot older than the last sync can force a full resync (unverified). There is no alert on `degraded` yet; the state

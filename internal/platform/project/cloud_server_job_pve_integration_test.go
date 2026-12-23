@@ -25,6 +25,8 @@ import (
 	"github.com/mutex-solutions/proxcloud/internal/pgdoc"
 	"github.com/mutex-solutions/proxcloud/internal/platform/audit"
 	"github.com/mutex-solutions/proxcloud/internal/platform/externalservice"
+	"github.com/mutex-solutions/proxcloud/internal/platform/lock"
+	"github.com/mutex-solutions/proxcloud/internal/platform/user"
 	"github.com/mutex-solutions/proxcloud/pkg/httpx"
 	"github.com/mutex-solutions/proxcloud/pkg/textcrypt"
 )
@@ -48,11 +50,20 @@ func (vm *buildFakeVM) templateFlag() int {
 type buildFake struct {
 	mu      sync.Mutex
 	vms     map[int]*buildFakeVM
-	tasks   map[string]int // UPID → the vmid of a clone still running (0: done)
+	tasks   map[string]int    // UPID → the vmid of a clone still running (0: done)
+	exits   map[string]string // UPID → exitstatus of a finished task when not OK (a failed power task)
 	n       int
 	hold    bool
 	clones  int
 	deletes int
+	// holdPower makes the power tasks the fake hands out run until the test ends them (f.finish).
+	holdPower bool
+	// powerExit, when set, makes every power task end at once with that exit status (not OK) instead of OK.
+	powerExit string
+	// taskPolls counts the task status reads served: a power action answer must not poll its task.
+	taskPolls int
+	// powerUPIDs records the UPIDs powerTask handed out, in order (the last one = the latest accepted task).
+	powerUPIDs []string
 	// nodeDown makes pve1 offline in the node list. gate, when set, sees each request before it is served, and may
 	// hold it: false answers it with an error.
 	nodeDown bool
@@ -72,6 +83,45 @@ func (f *buildFake) task(kind string, vmid int, running bool) string {
 		f.tasks[upid] = vmid
 	}
 	return upid
+}
+
+// powerTask makes a task UPID for a power verb; running marks a task that has not ended yet (-1), one that ends at
+// once is finished by the caller through finish. PVE's power verbs return their task at once.
+func (f *buildFake) powerTask(kind string, vmid int, running bool) string {
+	f.n++
+	upid := fmt.Sprintf("UPID:pve1:%08X:00000000:00000000:%s:%d:root@pam:", f.n, kind, vmid)
+	f.powerUPIDs = append(f.powerUPIDs, upid)
+	if running {
+		f.tasks[upid] = -1
+	} else {
+		f.tasks[upid] = 0
+	}
+	if f.powerExit != "" {
+		f.exits[upid] = f.powerExit
+	}
+	return upid
+}
+
+// lastPower is the latest power UPID the fake handed out.
+func (f *buildFake) lastPower() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.powerUPIDs[len(f.powerUPIDs)-1]
+}
+
+// polls is how many task status reads the fake has served.
+func (f *buildFake) polls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.taskPolls
+}
+
+// finish ends a running power task with the given exit status ("OK" or the provider's failure).
+func (f *buildFake) finish(upid, exit string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.tasks, upid)
+	f.exits[upid] = exit
 }
 
 func (f *buildFake) release() {
@@ -146,9 +196,12 @@ func (f *buildFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		say(rows)
 	case fakeTaskPath.MatchString(p):
+		f.taskPolls++
 		upid := fakeTaskPath.FindStringSubmatch(p)[1]
-		if f.tasks[upid] != 0 {
+		if f.tasks[upid] != 0 { // a clone still running, or a power task marked -1
 			say(map[string]any{"status": "running"})
+		} else if ex, ok := f.exits[upid]; ok {
+			say(map[string]any{"status": "stopped", "exitstatus": ex})
 		} else {
 			say(map[string]any{"status": "stopped", "exitstatus": "OK"})
 		}
@@ -187,10 +240,13 @@ func (f *buildFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			say(map[string]any{"status": vm.status, "qmpstatus": vm.status, "name": vm.name, "lock": vm.lock, "tags": vm.tags})
 		case "POST /status/start":
 			vm.status = "running"
-			say(f.task("qmstart", id, false))
+			say(f.powerTask("qmstart", id, false))
 		case "POST /status/stop":
 			vm.status = "stopped"
-			say(f.task("qmstop", id, false))
+			say(f.powerTask("qmstop", id, false))
+		case "POST /status/shutdown", "POST /status/reboot", "POST /status/reset":
+			// a soft stop, a reboot or a reset: the task runs until the test ends it (f.finish), as a soft stop does
+			say(f.powerTask("qm"+strings.TrimPrefix(m[2], "/status/"), id, f.holdPower))
 		case "DELETE ":
 			if vm.lock != "" {
 				http.Error(w, `{"data":null,"message":"VM is locked (`+vm.lock+`)"}`, http.StatusInternalServerError)
@@ -310,7 +366,7 @@ func serverJobHandler(ctx context.Context, t *testing.T, db *pgdoc.DB, jobs *dur
 func queueServerJob(ctx context.Context, t *testing.T, h *Handler, project, name string, change ...func(*pveServerPlan)) (*cloud.CloudResource, string) {
 	t.Helper()
 	proj, es := &Project{ID: project}, &externalservice.ExternalService{ID: "svc"}
-	reservation, _, herr := h.reservePVEServer(ctx, proj, es, pveQuotaDemand{VCPUs: 1, RAMMb: 512, Servers: 1, DiskGb: 10}, "", 0)
+	reservation, _, herr := h.reservePVEServer(ctx, proj, es, pveQuotaDemand{VCPUs: 1, RAMMb: 512, Servers: 1, DiskGb: 10}, "", 0, "")
 	if herr != nil {
 		t.Fatal(herr.Msg)
 	}
@@ -595,7 +651,7 @@ func TestServerCreateJobFailures(t *testing.T) {
 	if _, err := db.C("pveQuotaReservation").SetByID(ctx, reservation, pgdoc.M{"expiresAt": res.ExpiresAt.Add(-pve.BuildingGrace() - time.Minute)}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, herr := h.reservePVEServer(ctx, proj1, es, pveQuotaDemand{VCPUs: 1, RAMMb: 512, Servers: 1, DiskGb: 10}, "", 0); herr == nil {
+	if _, _, herr := h.reservePVEServer(ctx, proj1, es, pveQuotaDemand{VCPUs: 1, RAMMb: 512, Servers: 1, DiskGb: 10}, "", 0, ""); herr == nil {
 		t.Fatal("a second server passed a quota of one while the first is still being created")
 	}
 
@@ -603,9 +659,52 @@ func TestServerCreateJobFailures(t *testing.T) {
 	// two never on the same node.
 	nodes := []pve.Node{{Node: "pve1", Status: "online", MaxCPU: 8, MaxMem: 4 << 30}, {Node: "pve2", Status: "online", MaxCPU: 8, MaxMem: 4 << 30}}
 	big := pve.SchedReq{VCPUs: 1, RAMMb: 3 << 10}
-	ps, _ := h.pveFor(es)
-	if node, err := pve.PickNode(nodes, h.pveQueuedServers(ctx, ps, "svc", nil), big); err != nil || node != "pve2" {
+	count := func(vms []pve.ClusterResource) []pve.ClusterResource {
+		t.Helper()
+		pending, err := h.pveQueuedServers(ctx, es)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pending(vms)
+	}
+	queued := count(nil)
+	if len(queued) != 1 {
+		t.Fatalf("the queued create counts once, by its job or by its reservation: %v", queued)
+	}
+	// Its clone has the image's size until it is configured.
+	if _, err := db.C("pveServerBuild").SetByID(ctx, row.ExternalID, pgdoc.M{"vmid": 777}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for mib, rest := range map[int64]int64{128: 384, 512: 0} {
+		var left int64
+		for _, vm := range count([]pve.ClusterResource{{Type: "qemu", VMID: 777, Node: "pve1", MaxMem: mib << 20}}) {
+			left += vm.MaxMem >> 20
+		}
+		if left != rest {
+			t.Fatalf("a clone of %d MiB for a server of 512 counts for %d more, want %d", mib, left, rest)
+		}
+	}
+	// Its memory and its vCPUs count each by themselves: a clone with all of the one lacks the other.
+	if _, err := db.C("pveServerBuild").SetByID(ctx, row.ExternalID, pgdoc.M{"plan.req.Spec.VCPUs": 4}, nil); err != nil {
+		t.Fatal(err)
+	}
+	four := []pve.Node{{Node: "pve1", Status: "online", MaxCPU: 4, MaxMem: 16 << 30}}
+	for _, mib := range []int64{128, 512, 1024} {
+		clone := []pve.ClusterResource{{Type: "qemu", VMID: 777, Node: "pve1", MaxCPU: 1, MaxMem: mib << 20}}
+		if node, err := pve.PickNode(four, append(clone, count(clone)...), pve.SchedReq{VCPUs: 2, RAMMb: 512, OvercommitCPU: 1}); err == nil {
+			t.Fatalf("2 vCPUs on %s beside a server of 4 of 4, whose clone has 1 and %d MiB", node, mib)
+		}
+	}
+	if _, err := db.C("pveServerBuild").SetByID(ctx, row.ExternalID, pgdoc.M{"vmid": 0}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if node, err := pve.PickNode(nodes, queued, big); err != nil || node != "pve2" {
 		t.Fatalf("placed on %q (%v): the node of the queued create was taken again", node, err)
+	}
+	// It comes on top of what the node reports as used, which may all be VMs this token does not see.
+	used := []pve.Node{{Node: "pve1", Status: "online", MaxCPU: 8, MaxMem: 4 << 30, Mem: 3 << 30}}
+	if node, err := pve.PickNode(used, queued, pve.SchedReq{VCPUs: 1, RAMMb: 768}); err == nil {
+		t.Fatalf("768 MiB on %q, where 3 GiB of 4 are used and 512 MiB are promised", node)
 	}
 	// A server named by the row of a create still building answers 409, as it will exist, not 404.
 	if _, herr := h.pveServerRef(ctx, proj1, row.ID); herr == nil || herr.Status != http.StatusConflict || herr.Msg != errServerBuilding.Msg {
@@ -709,6 +808,28 @@ func TestServerCreateJobFailures(t *testing.T) {
 	failed(row, reservation, "cleaned_up", "could not be created")
 	if clones, _ := fake.counts(); clones != 0 {
 		t.Fatalf("%d clones", clones)
+	}
+}
+
+// Protection of a server waits for the place lock like a create, and says so when another placement keeps it: 409, to try
+// again, and not a backend that is down.
+func TestProtectionBesideAnotherPlacement(t *testing.T) {
+	ctx := context.Background()
+	db, jobs := serverJobDB(ctx, t, map[string]int{"p1": 1})
+	h := serverJobHandler(ctx, t, db, jobs, "http://127.0.0.1:1")
+	h.SetSDNLock(lock.New(db))
+	wait := placeLockWait
+	defer func() { placeLockWait = wait }()
+	placeLockWait = 200 * time.Millisecond
+	release, ok, err := h.PlaceLock(ctx, "svc")
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	defer release()
+	w := httptest.NewRecorder()
+	h.pveProtectionAction(w, httptest.NewRequest(http.MethodPost, "/", nil), &user.User{}, &Project{ID: "p1"}, &externalservice.ExternalService{ID: "svc"}, &cloud.CloudResource{ExternalID: "500"}, "ENABLE_PROTECTION")
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "Another change is being placed on this provider") {
+		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 }
 

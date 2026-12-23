@@ -120,6 +120,9 @@ export type ProjectService = {
   kubernetesImageVariants?: Record<string, string[]>
   // The provider's pinned platform (chart) version — feeds the opt-in "platform update" offer.
   kubernetesPlatformVersion?: string
+  // Whether new clusters of this location get block volumes; message says what that means for a claim when they do not.
+  // existing: a cluster without them may get them, which ENABLE_BLOCK_VOLUMES decides on the cluster's own provider.
+  kubernetesBlockVolumes?: { available: boolean; existing: boolean; message?: string }
   // Managed-database (dbaas) services only: the curated per-engine catalog the create
   // wizard offers, the provider's pinned platform (chart) version, the size limits the
   // create form validates against (0/absent = unbounded), and the optional StorageClass
@@ -145,6 +148,8 @@ export type DatabaseLimits = {
 
 export type DatabaseEngineOffer = {
   versions?: string[]
+  // Out of support: no new database, but an existing one still takes backups and restores into a new one.
+  retiredVersions?: string[]
   default?: string
   // Allowed replica counts (e.g. [1, 3]); absent = 1 or 3.
   replicas?: number[]
@@ -253,7 +258,13 @@ export type ProjectCostResponse = CostInfo & {
   projects?: Record<string, CostInfo>
   billingProfileCostInfo?: CostInfo
   proratedMonthEndCosts?: number
+  /** The base currency: the one of every amount here but payableAmount. */
+  currency?: string
+  /** Unpaid net of open and issued bills, before tax. A field left out is unknown, not zero. */
   dueAmount?: number
+  /** Left to pay on issued bills, with tax, in payableCurrency. */
+  payableAmount?: number
+  payableCurrency?: string
   balance?: number
   accountCredit?: number
   promotionalCredits?: number

@@ -216,6 +216,12 @@ class ClassifyTests(unittest.TestCase):
         got = run("images/build.py")
         self.assertEqual((got["jobs"], got["scan"], got["images"]), ({"installer"}, ["filesystem"], []))
 
+    def test_the_update_receiver_has_its_own_job(self):
+        for path in ("update-receiver/main.go", "update-receiver/go.sum", "update-receiver/Dockerfile", "update-receiver/README.md"):
+            got = run(path)
+            self.assertEqual((got["jobs"], got["spa"], got["scan"], got["images"]), ({"update_receiver"}, [], ["filesystem"], []), path)
+        self.assertNotIn("update_receiver", run("internal/updatecheck/updatecheck.go")["jobs"])
+
     def test_ci_definition_runs_everything(self):
         for path in (".github/scripts/ci_changes.py", ".github/scripts/tests/test_ci_changes.py",
                      ".github/workflows/security-scan.yml", ".github/workflows/test.yml", ".github/workflows/docker.yml",
@@ -343,8 +349,8 @@ class ClassifyTests(unittest.TestCase):
             for path in (ROOT / folder).glob("*.py"):
                 if path.name != "test_ci_changes.py" and re.search(r'ROOT / "(docs|CHANGELOG\.md)', path.read_text(encoding="utf-8")):
                     readers.add(path.name)
-        # test_assemble_changelog.py runs in rebrand-gate, which always runs.
-        self.assertEqual(readers, {"test_release_notes.py", "test_assemble_changelog.py"},
+        # test_assemble_changelog.py and test_brand_assets.py run in rebrand-gate, which always runs.
+        self.assertEqual(readers, {"test_release_notes.py", "test_assemble_changelog.py", "test_brand_assets.py"},
                          "a script test reads docs/ or CHANGELOG.md: add its files to RULES")
 
 

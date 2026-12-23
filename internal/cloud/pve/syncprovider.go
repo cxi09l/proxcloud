@@ -143,6 +143,7 @@ type ServerSyncProvider struct {
 	unread    map[int]bool
 	inventory *vmInventory
 	skipped   []SkippedVM
+	unsynced  map[int]bool // the VMs whose replication job had no completed sync when List read it
 }
 
 // Skipped is what the last List left out of the project's servers, and why.
@@ -171,6 +172,16 @@ func (p *ServerSyncProvider) Superseded(cached, fresh *cloud.CloudResource) bool
 	return vmUUIDChanged(cached, fresh) || supersededByIdentity(cached, fresh, serverIdentity)
 }
 
+// MergeCached carries over what a fresh list of the project's servers does not know: a power task's fault
+// (CarryServerFault), written on the row by the power job runner until a new power action replaces it. A sample does not
+// read snapshots and protection either: it leaves those of the row.
+func (p *ServerSyncProvider) MergeCached(cached, fresh map[string]any) {
+	CarryServerFault(cached, fresh)
+	if p.isSampled {
+		cloud.CopyServerAddons(cached, fresh)
+	}
+}
+
 func (p *ServerSyncProvider) List(ctx context.Context) ([]cloud.CloudResource, error) {
 	var err error
 	p.inventory, err = p.svc.readVMInventory(ctx, p.projectID, p.Type(), p.sampled, p.isSampled)
@@ -180,6 +191,7 @@ func (p *ServerSyncProvider) List(ctx context.Context) ([]cloud.CloudResource, e
 	vms, _ := splitVMs(p.inventory.page, p.svc.PoolFor(p.projectID))
 	p.unread = map[int]bool{}
 	p.skipped = nil
+	p.unsynced = map[int]bool{}
 	var known map[string]bool
 	if p.isSampled && p.cached != nil {
 		known = make(map[string]bool, len(p.cached))
@@ -231,6 +243,7 @@ func (p *ServerSyncProvider) List(ctx context.Context) ([]cloud.CloudResource, e
 			}
 			if protection != nil {
 				data["server"].(map[string]any)["protection"] = protection
+				p.unsynced[r.VMID] = protection["mode"] == nil && protection["lastSync"] == int64(0)
 			}
 			snaps, err := p.inventory.snapshots(ctx, r)
 			if err != nil {
@@ -293,7 +306,7 @@ func (p *ServerSyncProvider) sampledData(r ClusterResource) map[string]any {
 					specs = m
 				}
 			}
-			for _, k := range []string{"protection", "snapshots"} {
+			for _, k := range []string{"protection", "snapshots", "fault"} {
 				if v, ok := srv[k]; ok {
 					carried[k] = v
 				}

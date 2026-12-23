@@ -2,6 +2,7 @@ package platformlife
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -27,7 +28,10 @@ func TestConfirmDeleteData(t *testing.T) {
 	}
 }
 
-// Settings: an enabled store pair is preserved on every save, and turning it off needs the deleteData approval. The
+// built is a StoreHeldBy of an installation whose stores a run built.
+var built = []string{"the recorded component objectstore"}
+
+// Settings: a store pair a run built is preserved on every save, and turning it off needs the deleteData approval. The
 // approval accepts only a disabled block without extra data; it never enables or edits a pair.
 func TestPreserveObjectStoreApproval(t *testing.T) {
 	on := ObjectStoreSpec{Enabled: true, TenantSizeGiB: 100, InternalCapacityGiB: 50, Host: "s3.example.org"}
@@ -36,19 +40,19 @@ func TestPreserveObjectStoreApproval(t *testing.T) {
 	// Without the approval an off is refused, also to a bare disabled block.
 	for _, req := range []*ObjectStoreSpec{&off, {Enabled: false, TenantSizeGiB: 100}, {Enabled: true}, {}} {
 		s := Spec{ObjectStore: req}
-		if err := s.PreserveObjectStore(&stored, false); err != ErrObjectStorePreserved {
+		if err := s.PreserveObjectStore(&stored, built, false); !errors.Is(err, ErrObjectStorePreserved) {
 			t.Errorf("without approval %+v: %v", req, err)
 		}
 	}
 	// With the approval only a bare disabled block is accepted.
 	for _, req := range []*ObjectStoreSpec{{Enabled: false, TenantSizeGiB: 100}, {Enabled: true}, {Enabled: true, TenantSizeGiB: 99}} {
 		s := Spec{ObjectStore: req}
-		if err := s.PreserveObjectStore(&stored, true); err != ErrObjectStorePreserved {
+		if err := s.PreserveObjectStore(&stored, built, true); !errors.Is(err, ErrObjectStorePreserved) {
 			t.Errorf("with approval, invalid %+v: %v", req, err)
 		}
 	}
 	s := Spec{ObjectStore: &off}
-	if err := s.PreserveObjectStore(&stored, true); err != nil || !s.ObjectStore.equal(&off) {
+	if err := s.PreserveObjectStore(&stored, built, true); err != nil || !s.ObjectStore.equal(&off) {
 		t.Errorf("approved off: %v %+v", err, s.ObjectStore)
 	}
 	// The approval cannot create or change an enabled pair: over a disabled block it is refused, and over a missing
@@ -57,7 +61,7 @@ func TestPreserveObjectStoreApproval(t *testing.T) {
 	for _, prev := range []*ObjectStoreSpec{{}, &off} {
 		st := Spec{ObjectStore: prev}
 		req := Spec{ObjectStore: &on}
-		if err := req.PreserveObjectStore(&st, true); err != ErrObjectStorePreserved {
+		if err := req.PreserveObjectStore(&st, built, true); !errors.Is(err, ErrObjectStorePreserved) {
 			t.Errorf("approval enabled a pair over %+v: %v", prev, err)
 		}
 	}
@@ -65,14 +69,18 @@ func TestPreserveObjectStoreApproval(t *testing.T) {
 	for _, prev := range []*ObjectStoreSpec{nil, {}, &off} {
 		st := Spec{ObjectStore: prev}
 		req := Spec{ObjectStore: &on}
-		if err := req.PreserveObjectStore(&st, true); err != ErrObjectStorePreserved {
+		if err := req.PreserveObjectStore(&st, built, true); !errors.Is(err, ErrObjectStorePreserved) {
 			t.Errorf("a BOM without the store components enabled a pair over %+v: %v", prev, err)
 		}
 	}
-	// Missing still keeps the stored block, approval or not.
-	keep := Spec{}
-	if err := keep.PreserveObjectStore(&stored, true); err != nil || !reflect.DeepEqual(keep.ObjectStore, &on) {
-		t.Errorf("missing with approval: %v %+v", err, keep.ObjectStore)
+	// Missing never answers with the block kept: it is refused, naming what holds it, approval or not.
+	for _, approved := range []bool{false, true} {
+		for _, prev := range []*ObjectStoreSpec{&on, &off} {
+			drop := Spec{}
+			if err := drop.PreserveObjectStore(&Spec{ObjectStore: prev}, built, approved); !errors.Is(err, ErrObjectStorePreserved) || !strings.Contains(err.Error(), built[0]) {
+				t.Errorf("missing over %+v, approval %v: %v", prev, approved, err)
+			}
+		}
 	}
 }
 
@@ -155,14 +163,14 @@ func TestStatefulSystemMemory(t *testing.T) {
 	baseline := before
 
 	// The shipped BOM has no stateful feature: nothing changes.
-	if got := in.statefulSystemMiB(); got != 0 {
+	if got := in.optionalMiB(GroupSystem); got != 0 {
 		t.Fatalf("shipped BOM counts %d MiB", got)
 	}
 	// A BOM with the store pair selects it only when the settings enable the block.
 	bom := Embedded{SHA256: "test", BOM: withStoreGateway(t, embedded(t))}
 	overrideCurrent(t, bom)
 	in.Spec.ObjectStore = &ObjectStoreSpec{Enabled: true}
-	if got, want := in.statefulSystemMiB(), 2*statefulComponentMiB; got != want {
+	if got, want := in.optionalMiB(GroupSystem), 2*statefulComponentMiB; got != want {
 		t.Fatalf("store pair: %d MiB, want %d", got, want)
 	}
 	need, _ := in.PlannedMemoryMiB()
@@ -180,7 +188,7 @@ func TestStatefulSystemMemory(t *testing.T) {
 	}
 	// Disabled: not selected, nothing counted.
 	in.Spec.ObjectStore = &ObjectStoreSpec{}
-	if got := in.statefulSystemMiB(); got != 0 {
+	if got := in.optionalMiB(GroupSystem); got != 0 {
 		t.Errorf("disabled store counts %d MiB", got)
 	}
 }

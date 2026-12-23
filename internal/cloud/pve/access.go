@@ -2,11 +2,17 @@ package pve
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"path"
+	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Access management: the narrow per-cluster tokens of managed Kubernetes, and their revocation.
@@ -194,23 +200,235 @@ func (c *Client) RevokeClusterCSIToken(ctx context.Context, clusterID string) er
 	return c.revokeMinted(ctx, csiUser, clusterID)
 }
 
+// csiGatewayTokenName is the name of every gateway token the portal makes. The installer's is csi@pve!gateway, and an
+// operator may have a csi@pve!gateway-prod: the portal never deletes a token with another name.
+var csiGatewayTokenName = regexp.MustCompile(`^gateway-[0-9a-f]{8}$`)
+
+// MintCSIGatewayToken creates a token for the CSI gateway under csi@pve, with no right of its own: GrantCSIGateway
+// gives it its rows. The portal token may create it because csi@pve is a member of KubeMintGroup.
+func (c *Client) MintCSIGatewayToken(ctx context.Context) (tokenID, secret string, err error) {
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		return "", "", err
+	}
+	return c.CreateAPIToken(ctx, csiUser, "gateway-"+hex.EncodeToString(b))
+}
+
+// DeleteCSIGatewayToken deletes a gateway token the portal made. deleted is false, and nothing is sent, for any other.
+func (c *Client) DeleteCSIGatewayToken(ctx context.Context, tokenID string) (deleted bool, err error) {
+	name, ok := strings.CutPrefix(tokenID, csiUser+"!")
+	if !ok || !csiGatewayTokenName.MatchString(name) {
+		return false, nil
+	}
+	return true, c.DeleteAPIToken(ctx, csiUser, name)
+}
+
+// CSIGatewayPrivileges is what the gateway's token must hold: on the pool of each project with a cluster what an
+// attach and a detach need, on each store what a disk needs.
+func CSIGatewayPrivileges(pools, stores []string) []PrivCheck {
+	var out []PrivCheck
+	for _, p := range pools {
+		out = append(out, PrivCheck{Path: "/pool/" + p, Privs: []string{"VM.Audit", "VM.Config.Disk"}})
+	}
+	for _, s := range stores {
+		out = append(out, PrivCheck{Path: "/storage/" + s, Privs: []string{"Datastore.Allocate", "Datastore.AllocateSpace", "Datastore.Audit"}})
+	}
+	return out
+}
+
+// ErrGatewayRights: the gateway's token lacks rights although its row was written: another row, or the user's own
+// rights, caps it on that path.
+var ErrGatewayRights = errors.New("the CSI gateway's token lacks rights on Proxmox")
+
+// GatewayLacks is what of checks the calling token does not hold: the paths with the missing privileges alone. One read
+// (GET /access/permissions without a path) answers for every path that has an ACL row, so a site with hundreds of
+// projects costs one call. A path it leaves out is asked for by itself only when a path above it is in the answer: a
+// right is inherited from a row above, and that row's path is listed.
+func (c *Client) GatewayLacks(ctx context.Context, checks []PrivCheck) ([]PrivCheck, error) {
+	var all map[string]map[string]any // path → priv → propagate flag
+	if err := c.get(ctx, "/access/permissions", nil, &all); err != nil {
+		return nil, err
+	}
+	var out []PrivCheck
+	for _, chk := range checks {
+		have := map[string]bool{}
+		for p := range all[chk.Path] {
+			have[p] = true
+		}
+		for up := chk.Path; len(have) == 0 && up != "/"; {
+			if up = path.Dir(up); len(all[up]) > 0 {
+				var err error
+				if have, err = c.Permissions(ctx, chk.Path); err != nil {
+					return nil, err
+				}
+				break
+			}
+		}
+		if miss := slices.DeleteFunc(slices.Clone(chk.Privs), func(p string) bool { return have[p] }); len(miss) > 0 {
+			out = append(out, PrivCheck{Path: chk.Path, Privs: miss})
+		}
+	}
+	return out, nil
+}
+
+// GrantCSIGateway makes sure tokenID holds CSIGatewayPrivileges. gw is a client on that token: it reads what the token
+// holds, and only a path that lacks something gets a row, so a token with a wider grant of its own (the installer's, on
+// /pool and /storage) is never touched. The role on a pool is ProxCloudCAPI: the portal token may write no role there
+// that holds a privilege it lacks (Datastore.Allocate), and csi@pve caps it to its own rights.
+// ponytail: one write per missing row, since Proxmox takes one path per call: a new token on a site with many hundreds
+// of projects needs that many writes within the caller's time.
+func (c *Client) GrantCSIGateway(ctx context.Context, gw *Client, tokenID string, pools, stores []string) error {
+	lacks, err := gw.GatewayLacks(ctx, CSIGatewayPrivileges(pools, stores))
+	if err != nil {
+		return err
+	}
+	for _, chk := range lacks {
+		role := roleCSI
+		if strings.HasPrefix(chk.Path, "/pool/") {
+			role = roleCAPI
+		}
+		if err := c.SetACL(ctx, chk.Path, role, []string{tokenID}, false); err != nil {
+			return fmt.Errorf("write %s on %s: %w", role, chk.Path, err)
+		}
+	}
+	for try := 1; len(lacks) > 0; try++ {
+		if lacks, err = gw.GatewayLacks(ctx, lacks); err != nil {
+			return err
+		}
+		if len(lacks) == 0 {
+			break
+		}
+		if try == 3 {
+			return fmt.Errorf("%w: %s lacks %s", ErrGatewayRights, tokenID, lacks[0])
+		}
+		// The node that answers may not have the new rows yet.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(gatewayRightsWait):
+		}
+	}
+	return nil
+}
+
+// gatewayRightsWait is the pause between two reads of the rows just written; the tests shorten it.
+var gatewayRightsWait = time.Second
+
+// UserToken is one token of a user, as GET /access/users/{user}/token lists it: tokenid is the name alone.
+type UserToken struct {
+	TokenID string `json:"tokenid"`
+	Comment string `json:"comment"`
+}
+
+// ListUserTokens lists the tokens of a user. A user that does not exist has no token: the list is empty.
+func (c *Client) ListUserTokens(ctx context.Context, user string) ([]UserToken, error) {
+	var out []UserToken
+	err := c.get(ctx, "/access/users/"+url.PathEscape(user)+"/token", nil, &out)
+	if err != nil && isTokenAbsent(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // revokeMinted deletes the token user!name when it exists. PVE answers the delete of a token that was never made with
 // a 500 in the node's log, so the user's tokens are listed first and nothing is sent when the list answers without
 // it. A list that fails proves nothing: the delete is sent as before.
 func (c *Client) revokeMinted(ctx context.Context, user, name string) error {
-	var have []struct {
-		TokenID string `json:"tokenid"`
-	}
-	if err := c.get(ctx, "/access/users/"+url.PathEscape(user)+"/token", nil, &have); err == nil {
-		minted := false
-		for _, t := range have {
-			minted = minted || t.TokenID == name
-		}
-		if !minted {
+	if have, err := c.ListUserTokens(ctx, user); err == nil {
+		if !slices.ContainsFunc(have, func(t UserToken) bool { return t.TokenID == name }) {
 			return nil
 		}
 	}
 	return c.DeleteAPIToken(ctx, user, name)
+}
+
+// PlatformTokenMarker returns the comment the root command of installationID (EnrollScript) puts on the two platform
+// tokens it makes. Remove deletes exactly the tokens that carry it.
+func PlatformTokenMarker(installationID string) string { return "proxcloud:" + installationID }
+
+// PlatformTokenIDs are the two platform tokens of managed services, the fixed ids the root command of step 2 makes.
+var PlatformTokenIDs = []string{CAPITokenID, CSITokenID}
+
+// States of RevokePlatformTokens for one platform token.
+const (
+	// PlatformTokenDeleted: the token carried this installation's comment mark and was deleted. Its ACL rows on the paths
+	// the portal token may modify went first; rows on the platform pools and on / stay as dead lines (see RevokePlatformTokens).
+	PlatformTokenDeleted = "deleted"
+	// PlatformTokenLeft: the token exists with another comment (or none); something else may use it, so it is untouched.
+	PlatformTokenLeft = "left"
+	// PlatformTokenNotChecked: the portal token may not list or delete it (403: it lacks User.Modify on the group).
+	PlatformTokenNotChecked = "not checked"
+	// PlatformTokenGone: the token does not exist.
+	PlatformTokenGone = "gone"
+)
+
+// PlatformTokenResult is what RevokePlatformTokens found and did with one platform token.
+type PlatformTokenResult struct {
+	TokenID string // capmox@pve!capi or csi@pve!csi
+	Name    string // capi or csi: the token name alone
+	State   string // PlatformTokenDeleted, PlatformTokenLeft, PlatformTokenNotChecked or PlatformTokenGone
+	Comment string // the comment Proxmox lists, when the token exists
+}
+
+// RevokePlatformTokens deletes the platform tokens capmox@pve!capi and csi@pve!csi when their comment is
+// PlatformTokenMarker(installationID) — the mark the root command of step 2 (EnrollScript) puts on the tokens it makes
+// — and never another token: one of that name with another comment (or none) may be in use by something else and is
+// answered PlatformTokenLeft. A token already gone is PlatformTokenGone and sends no delete. The tokens are listed
+// first because a delete alone cannot say whose token it is. Each delete also runs DeleteAPIToken, which removes the
+// token's ACL rows on the paths the portal token may modify (GET /access/acl lists only those). The rows the portal
+// token may not modify — capmox@pve!capi on "/", "/pool/proxcloud-system" and "/pool/proxcloud-seed", csi@pve!csi on
+// "/pool/proxcloud-system" — are not listed to it and stay in user.cfg as dead lines until Proxmox next writes that
+// file (the next install's root command does; Proxmox warns "ignore invalid acl token" meanwhile, and the lines are
+// harmless, as DeleteAPIToken describes). The portal token may do this: it holds ProxCloudKubeToken (User.Modify) on
+// the group of the two users (KubeMintGroup). A portal token that lacks it (no User.Modify on /access/groups/proxcloud-kube:
+// the Check's privileges:kubemint and mint-scope rows name it) is answered PlatformTokenNotChecked for that token
+// and nothing is sent: whose token it is cannot be known, and a Remove does not fail for lack of the right. It answers one result per token, in the order of PlatformTokenIDs,
+// joined with any other error.
+func (c *Client) RevokePlatformTokens(ctx context.Context, installationID string) ([]PlatformTokenResult, error) {
+	marker := PlatformTokenMarker(installationID)
+	var out []PlatformTokenResult
+	var errs []error
+	for _, id := range PlatformTokenIDs {
+		user, name, _ := strings.Cut(id, "!")
+		res := PlatformTokenResult{TokenID: id, Name: name}
+		tokens, err := c.ListUserTokens(ctx, user)
+		switch {
+		case IsForbidden(err):
+			res.State = PlatformTokenNotChecked
+			out = append(out, res)
+			continue
+		case err != nil:
+			errs = append(errs, fmt.Errorf("list the tokens of %s: %w", user, err))
+			continue
+		}
+		i := slices.IndexFunc(tokens, func(t UserToken) bool { return t.TokenID == name })
+		if i < 0 {
+			res.State = PlatformTokenGone
+			out = append(out, res)
+			continue
+		}
+		res.Comment = tokens[i].Comment
+		if res.Comment != marker {
+			res.State = PlatformTokenLeft
+			out = append(out, res)
+			continue
+		}
+		err = c.DeleteAPIToken(ctx, user, name)
+		switch {
+		case IsForbidden(err):
+			res.State = PlatformTokenNotChecked
+		case err != nil:
+			errs = append(errs, fmt.Errorf("delete the token %s: %w", id, err))
+			continue
+		default:
+			res.State = PlatformTokenDeleted
+		}
+		out = append(out, res)
+	}
+	return out, errors.Join(errs...)
 }
 
 // PrivCheck is one ACL path and the privileges the token must hold there.
@@ -218,6 +436,8 @@ type PrivCheck struct {
 	Path  string
 	Privs []string
 }
+
+func (p PrivCheck) String() string { return strings.Join(p.Privs, ", ") + " on " + p.Path }
 
 // PlatformPrivileges is the ProxCloudPlatform role as the portal token needs it,
 // per ACL path (docs/proxmox-permissions.md keeps the pveum commands in sync).
@@ -324,8 +544,8 @@ type ManagedACL struct {
 // ManagedACLs are the rows ManagedSetupScript writes for the portal token portalTokenID, with boot the store of the
 // platform VMs' disks (and of proxmox-csi's volumes), iso the node-local store of their bootstrap ISOs and importStorage
 // PlatformSetupScript's (none when ""). Installer stage 10 writes the same rows in split_acls and nas_mint_acls,
-// without the SeedPool ones and with two for the CSI gateway's token, which has no listener on Compose (a test keeps
-// the two equal).
+// without the SeedPool ones and with two for the CSI gateway's token, which the script needs none for: the portal
+// makes that token itself with the grants below (MintCSIGatewayToken, GrantCSIGateway). A test keeps the two equal.
 func ManagedACLs(portalTokenID, boot, iso, importStorage string) []ManagedACL {
 	portal, _, _ := strings.Cut(portalTokenID, "!")
 	acls := []ManagedACL{
@@ -546,7 +766,7 @@ func (c *Client) privileges(ctx context.Context, checks []PrivCheck, held bool) 
 			}
 		}
 		if len(miss) > 0 {
-			out = append(out, strings.Join(miss, ", ")+" on "+chk.Path)
+			out = append(out, PrivCheck{Path: chk.Path, Privs: miss}.String())
 		}
 	}
 	return out, nil

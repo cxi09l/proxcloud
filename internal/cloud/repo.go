@@ -131,12 +131,19 @@ func (r *Repo) upsert(ctx context.Context, res *CloudResource, merge func(cached
 		if err != nil {
 			return err
 		}
+		// A server's refresh or rename that comes after its delete must not bring the row, and its bill, back.
+		if merge != nil && res.Type == TypeServer && res.ID != "" && (!found || id != res.ID) {
+			return ErrRowGone
+		}
 		if found {
 			if own && res.ProjectID != "" && cur.ProjectID != res.ProjectID {
 				return &ExternalIDHeldError{ExternalID: res.ExternalID, ProjectID: cur.ProjectID, RowID: id}
 			}
 			if merge != nil && res.Data != nil {
 				merge(cur.Data, res.Data)
+			}
+			if err := r.settleAddons(tc, &cur, res.Data); err != nil {
+				return err
 			}
 			rec := toDbRecord(res)
 			if own {
@@ -198,6 +205,9 @@ func (r *Repo) update(ctx context.Context, res *CloudResource, own bool) (*Cloud
 		// would leave the row out of every sync, for good.
 		if res.UpdatedAt == nil || (cur.UpdatedAt != nil && cur.UpdatedAt.After(*res.UpdatedAt)) {
 			return nil // OCC reject (DB newer) — caller re-reads latest
+		}
+		if err := r.settleAddons(tc, &cur, res.Data); err != nil {
+			return err
 		}
 		if _, err := r.resources.SetByID(tc, id, toDbRecord(res), nil); err != nil {
 			return err
@@ -309,6 +319,33 @@ func (r *Repo) MarkMovingIfUnchanged(ctx context.Context, res *CloudResource, t 
 // clock may run ahead of this one's.
 func (r *Repo) SetPendingData(ctx context.Context, res *CloudResource, data map[string]any, t time.Time) (bool, error) {
 	return r.resources.SetFieldsOne(ctx, pgdoc.M{"_id": res.ID, "externalId": res.ExternalID}, pgdoc.M{"data": data, "updatedAt": t}, nil)
+}
+
+// SetServerFault writes data.server.fault.message on a server row, by its id, while the row still carries task as
+// the last accepted power task (CloudResource.PowerTask, a task digest): the one reason the row shows for a power
+// task that failed after the API accepted it. false when a newer power action went through since: the stale task's
+// fault is dropped. It touches nothing else of the row and ignores updatedAt (the fault is the latest word on the
+// task, whatever clock stamped the row last); a sync carries it over (pve.CarryServerFault).
+func (r *Repo) SetServerFault(ctx context.Context, id, task, message string) (bool, error) {
+	return r.resources.SetFieldsOne(ctx, pgdoc.M{"_id": id, "powerTask": task}, pgdoc.M{"data.server.fault": map[string]any{"message": message}}, nil)
+}
+
+// SetPowerTask records task ("" for a no-op: unset) as the last accepted power task of a server row, by its id, and
+// drops data.server.fault: a new power action took over, so an older task's late fault is dropped by the filter in
+// SetServerFault and the old fault goes with its task. ErrRowGone when no row took it: the caller must then not leave
+// the task to a job, whose fault would be dropped as stale.
+func (r *Repo) SetPowerTask(ctx context.Context, id, task string) error {
+	set, unset := pgdoc.M(nil), []string{"data.server.fault"}
+	if task == "" {
+		unset = append(unset, "powerTask")
+	} else {
+		set = pgdoc.M{"powerTask": task}
+	}
+	ok, err := r.resources.SetFieldsOne(ctx, pgdoc.M{"_id": id}, set, unset)
+	if err == nil && !ok {
+		return ErrRowGone
+	}
+	return err
 }
 
 // SetDataSince records how old the resource's data is (CloudResource.DataSince).
@@ -433,6 +470,10 @@ func (r *Repo) DeleteAndArchive(ctx context.Context, res *CloudResource, now tim
 		return err
 	}
 	return r.db.WithTx(ctx, func(tc context.Context) error {
+		res, err := r.withStoredAddons(tc, res)
+		if err != nil {
+			return err
+		}
 		if res.ID != "" {
 			if _, err := r.resources.DeleteByID(tc, res.ID); err != nil {
 				return err

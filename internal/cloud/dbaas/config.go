@@ -191,8 +191,8 @@ func (c Config) Validate() error {
 		return fmt.Errorf("dbaas provider: %s", p)
 	}
 	if c.Backup.PlatformManaged {
-		// The engine catalog is no condition: a provider that offers other engines too stays usable when a platform
-		// run writes this block, and the store takes its PostgreSQL databases only (BacksUp).
+		// The engine catalog is no condition: a provider stays usable whatever it offers when a platform run writes this
+		// block. The store takes the databases of every engine with the BACKUP capability; the others get no block (BacksUp).
 		if !c.Backup.Enabled() {
 			return fmt.Errorf("dbaas provider: platform backups require a configured store")
 		}
@@ -268,7 +268,11 @@ func (s DatabaseSpec) Validate(c Config) error {
 	if offer.Beta && !s.BetaAck {
 		return fmt.Errorf("database: engine %q is in beta — pass beta:true to acknowledge", s.Engine)
 	}
-	if s.Version == "" || !slices.Contains(offer.Versions, s.Version) {
+	retired := VersionRetired(s.Engine, s.Version)
+	if retired && s.RestoreFrom == nil {
+		return fmt.Errorf("database: %s %s is %w", s.Engine, s.Version, ErrVersionRetired)
+	}
+	if s.Version == "" || (!retired && !slices.Contains(offer.Versions, s.Version)) {
 		return fmt.Errorf("database: version %q is not offered for engine %s", s.Version, s.Engine)
 	}
 	if replicas := offer.ReplicaChoices(); !slices.Contains(replicas, s.Replicas) {
@@ -298,6 +302,11 @@ func (s DatabaseSpec) Validate(c Config) error {
 		// for the right base backup themselves.
 		if s.Engine == EngineMySQL && s.RestoreFrom.BackupName == "" {
 			return fmt.Errorf("database: restoring %s needs a specific backup to restore from", s.Engine)
+		}
+		// Percona replays binlogs only from a binlog server (spec.backup.pitr.binlogServer), which the chart does
+		// not render. The operator then ends the restore in Error and leaves the new database running EMPTY.
+		if s.Engine == EngineMySQL && s.RestoreFrom.TargetTime != "" {
+			return fmt.Errorf("database: %s restores a whole backup, not a point in time; leave targetTime out", s.Engine)
 		}
 	}
 	if s.CPU < 1 || (c.Limits.MaxCPU > 0 && s.CPU > c.Limits.MaxCPU) {
@@ -333,7 +342,7 @@ func LimitText(field string, minV, maxV int) string {
 // NOT here: they live in the provider secret and are written to a Secret on the DB cluster,
 // because every operator takes them as a SecretKeySelector and values must stay readable.
 type BackupConfig struct {
-	// PlatformManaged is reserved for the platform's own PostgreSQL backup
+	// PlatformManaged is reserved for the platform's own database backup
 	// store (the internal store; one bucket per project, "cnpg-backups-<projectId>"
 	// by default). Neither a customer request nor a raw provider JSON enables it:
 	// DbaasConfig reads it from a provider registered by a platform installation
@@ -374,10 +383,10 @@ type BackupConfig struct {
 // Enabled reports whether the provider can back anything up at all.
 func (b BackupConfig) Enabled() bool { return b.Bucket != "" && b.Endpoint != "" }
 
-// BacksUp reports whether this provider's store takes the backups of an engine. The platform's own store takes
-// PostgreSQL only; an operator's store every engine that has a backup mechanism.
+// BacksUp reports whether this provider's store takes the backups of an engine: every engine that has a backup
+// mechanism, on the platform's own store and on an operator's.
 func (c Config) BacksUp(engine string) bool {
-	return c.Backup.Enabled() && Capabilities[engine]["BACKUP"] && (!c.Backup.PlatformManaged || engine == EnginePostgreSQL)
+	return c.Backup.Enabled() && Capabilities[engine]["BACKUP"]
 }
 
 // BucketFor is the bucket one project's database backups land in. A platform-managed store gives every project its
@@ -465,11 +474,13 @@ type RestoreSource struct {
 	// TargetTime (RFC3339) recovers to that instant instead of the latest available state.
 	// Empty = replay everything, i.e. as close to the failure as the archive reaches.
 	TargetTime string
-	// PITR asks for true point-in-time recovery rather than "the nearest backup". Only
-	// meaningful for mariadb, and only when the SOURCE ran replication — 26.6.0 archives
-	// binlogs on no other topology. The handler decides it from the source's replica count;
-	// customers never send it.
+	// PITR asks the chart to replay binlogs (mariadb only) rather than to land on the last
+	// physical backup before TargetTime. Nothing sets it, and customers never send it:
+	// mariadb-operator archives binlogs only from a source with spec.pointInTimeRecoveryRef,
+	// which the chart does not render, and a replay without an archive never finishes.
 	PITR bool
+	// OSBase is the source's PostgresOSBase. CreateDatabase reads it off the source; customers never send it.
+	OSBase string
 	// BackupName pins WHICH backup to start from. Optional for CNPG and mariadb, which find
 	// the right base backup themselves; REQUIRED for mysql, whose restore CR names a specific
 	// PerconaServerMySQLBackup object rather than searching the object store.
@@ -532,8 +543,8 @@ const (
 	platformMaxRetentionDays     = 30
 )
 
-func (b BackupConfig) defaultRetentionDays(engine string) int {
-	if b.PlatformManaged && engine == EnginePostgreSQL {
+func (b BackupConfig) defaultRetentionDays() int {
+	if b.PlatformManaged {
 		return platformDefaultRetentionDays
 	}
 	return DefaultBackupRetentionDays

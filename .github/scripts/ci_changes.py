@@ -33,7 +33,7 @@ IMAGES = {
     "controlled-base-prototype": ("deploy/templates/base/Dockerfile.controlled", "deploy/templates", "", None),
 }
 SPA = ("client", "admin")
-JOBS = ("go_test", "go_guest", "installer", "template_images", "base_images", "sso_drill")
+JOBS = ("go_test", "go_guest", "installer", "template_images", "base_images", "sso_drill", "update_receiver")
 EVERYTHING = frozenset(JOBS) | {"filesystem"} | frozenset(IMAGES) | {"spa:" + app for app in SPA}
 
 GO_IMAGES = ("api", "sandbox-proxy", "sandbox-runtime")
@@ -51,13 +51,14 @@ RULES = (
     # read by the filesystem scan) is unknown and runs everything.
     # Markdown under web/*/src/docs/content is bundled into the consoles: it is web code, not this row.
     ("docs", r"(docs/.*|[^/]+)\.md$|LICENSE$", ()),
-    # Brand images under docs/assets/brand (logos, mark, icon, social preview): no build or test reads them.
+    # Brand images under docs/assets/brand (logos, mark, icon, social preview): no build reads them, and the test that
+    # compares the consoles' copies with them (test_brand_assets.py) is in rebrand-gate, which always runs.
     # The README's tour clip and its still stay off this row, on the reviewed unknown list of test_ci_changes.py.
     ("docs", r"docs/assets/brand/[^/]+\.(svg|png)$", ()),
     # CHANGELOG.md is read by a Go test too (TestEveryReleaseHasItsPreviousBOM), but only a release pull request
     # edits it (change log fragments, assemble_changelog.py check), and a release sets the BOM's release line,
     # which runs go-test: the file alone selects only the script tests that read it.
-    ("docs", r"docs/(proxmox-permissions|vm-artifact-publishing|billing)\.md$", ("go_test",)),
+    ("docs", r"docs/(managed-services|proxmox-permissions|vm-artifact-publishing|billing|managed-k8s)\.md$", ("go_test",)),
     ("docs", r"docs/releases/|CHANGELOG\.md$", ("installer",)),
     # A release pull request (it adds docs/releases/vX.Y.Z.md) always runs the real-guest load balancer tests.
     ("docs", r"docs/releases/", ("go_guest",)),
@@ -90,6 +91,9 @@ RULES = (
             r"|internal/platform/(sso|user|org|projectinvite|account)/|pkg/auth/", ("sso_drill",)),
     ("installer", r"installer/", TESTS),
     ("images", r"images/", ("installer", "filesystem")),
+    # The update service (docs/update-check.md): a Go module of its own. Its image is built, scanned and published by
+    # app-updates.yml, which has a paths filter of its own.
+    ("update_receiver", r"update-receiver/", ("update_receiver", "filesystem")),
     ("web_client", r"web/client/", ("spa:client", "web-client", "filesystem")),
     # Read by TestMenuURLPlaceholders (internal/platform/admin): the API offers what the client portal fills.
     ("web_client", r"web/client/src/lib/menu-url-placeholders\.json$", ("go_test",)),

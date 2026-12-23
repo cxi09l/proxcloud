@@ -7,7 +7,8 @@
     "release": "0.9.0",
     "sha256": ""
   },
-  "allowed": false,
+  "allowed": true,
+  "confirm": "upgrade lab to 0.9.0",
   "changes": [
     {
       "name": "release",
@@ -46,10 +47,12 @@
     {
       "cluster": "workload",
       "name": "cilium",
-      "from": "1.18.16@sha256:d588295d0f5c6475f140a05da585a5749f992a63493b008ed89535c7f33e2533",
-      "to": "1.18.17@sha256:d588295d0f5c6475f140a05da585a5749f992a63493b008ed89535c7f33e2533",
-      "class": "refused",
-      "blocking": "not supported by this release: a third-party chart is upgraded only by a later release (this one moves the product's own charts and cert-manager)"
+      "from": "1.18.16",
+      "to": "1.18.17",
+      "class": "chart",
+      "stage": "workload-platform",
+      "wave": 0,
+      "impact": "cilium moves to the new chart version. ArgoCD syncs only the objects the new chart renders differently, and the chart's own rollout replaces the pods it changed. The Cilium agent and its Envoy proxy are each replaced on up to two nodes at a time, and the one operator pod once. While a node's agent is down, its loaded programs keep forwarding and keep the policies: upstream expects little or no effect on connections that meet no policy or an L3/L4 policy. Until that agent is Ready the node starts no new pod and applies no new or changed policy, and DNS lookups through Cilium's DNS proxy fail there: those of every sandbox on the platform cluster, and of every function with network rules of its own. kube-proxy and MetalLB are not restarted. Not tried on a lab. Upstream asks for a pre-flight check before the move; the run makes none (docs/managed-services.md, \"A Cilium move\"). The release read the pair's upgrade notes and compared the render before it listed the installed version in upgradeFrom. No machine of the platform cluster is replaced and nothing is written on Proxmox, so no seed backup is needed. There is no way back: a platform does not go back to a BOM."
     },
     {
       "cluster": "workload",
@@ -72,7 +75,5 @@
       "impact": "The Application moves to the new chart version. ArgoCD syncs only the objects the new chart renders differently, and starts no sync when there is none. No pod of a tenant restarts."
     }
   ],
-  "blocking": [
-    "workload/cilium: not supported by this release: a third-party chart is upgraded only by a later release (this one moves the product's own charts and cert-manager)"
-  ]
+  "blocking": []
 }

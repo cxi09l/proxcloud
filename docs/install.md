@@ -38,6 +38,7 @@ installer's split path end to end; dated lab reports below remain historical.
 |---|---|
 | Installer host | Linux with `python3`, `openssl`, `docker` and `helm`; `make deps` creates a virtualenv with `ansible-core`. SSH to the management host(s). `docker` and `helm` are for `images.build`, the default. |
 | Proxmox VE | 9.2 or newer, datacenter firewall on, nftables firewall on every node. For EVPN tenant networks, `frr-pythontools` on every node. For `mode: split`, `libpve-access-control` 9.2.1 or newer on every node (`pveversion -v \| grep access-control`; [why](proxmox-permissions.md#the-mint-grant-in-m1)); the installer does not check it. |
+| `simple` SDN zones | Stage 60 tries to set and check [gateway MAC announcements](cloud-integration.md#gateway-mac-changes-on-simple-zones) on Proxmox nodes it can reach with root privileges through the optional `pve` inventory. It names unverified nodes, prints the manual commands, and continues. |
 | Management host | `mgmt.placement: ssh` (default): 1 or 3 Linux hosts with sudo, 4 vCPU and 8 GiB RAM or more, that are **not** Proxmox nodes. `mgmt.placement: pve-vm`: the installer creates the VMs. |
 | Network | The management host reaches the Proxmox API, port 8006, and the internet (k3s, charts, images). OS-template builds use a reserved unused static address on the template bridge/access VLAN; the build host must reach its SSH port and the guest must reach working DNS/package repositories. DHCP is not required for OS templates. |
 | Credential | A root-equivalent Proxmox credential for the install, in the vault. The portal itself runs on a least-privilege token the installer creates ([proxmox-permissions.md](proxmox-permissions.md)). |
@@ -52,14 +53,14 @@ installer's split path end to end; dated lab reports below remain historical.
 | 25 | `25-mgmt-vms.yml` | `placement: pve-vm` only: the management VMs. |
 | 20 | `20-templates.yml` | OS templates through [images/build.py](../images/README.md), from the first management host. |
 | 30 | `30-mgmt-cluster.yml` | k3s, always with `--cluster-init`. |
-| 35 | `35-local-images.yml` | `images.build`: builds images and chart from this checkout, into a registry on the management cluster. A tag already there is not rebuilt. |
+| 35 | `35-local-images.yml` | `images.build`: builds images and chart from this checkout, into a registry on the management cluster. A tag already there is not rebuilt. The consoles show the release when the checkout is at its tag with no local change to the image sources, else `X.Y.Z-dev+<commit>`. |
 | 40 | `40-mgmt-platform.yml` | Read-only existing-site migration gate, then ArgoCD and Applications: cert-manager, CloudNativePG, ProxCloud (API, consoles, Keycloak, PostgreSQL durable jobs). No new RabbitMQ. Scheduler/debug off unless explicitly enabled; workers always finish queued work. |
 | 45 | `45-object-store.yml` | The object store, see below. |
 | 50 | `50-services-cluster.yml` | `mode: split`: Cluster API and CAPMOX on the mgmt cluster, then the services cluster and its platform. See "Split mode" below. |
 | 55 | `55-sandbox-cluster.yml` | `mode: split` with `sandbox.enabled`: the sandbox cluster's vnet, the cluster from the kamaji chart, then `deploy/sandbox-cluster` on it. See "Sandbox cluster" below. |
 | 55 | `55-sandbox-registry.yml` | `sandbox.registry.address` set: the sandbox registry (Zot on the services cluster, its bucket on the object store), the images of `deploy/templates/images.yaml` copied in and pre-pulled on every sandbox node. Also run by `make upgrade`. See "Sandbox registry" below. |
 | 56 | `56-sandbox-edge.yml` | `sandbox.enabled`: the public entry of sandbox ports: `sandbox-proxy` and its MetalLB address, the wildcard certificate on the services cluster and its copy, the DNS record and TSIG key on PowerDNS, the HAProxy entry appliance. Also run by `make upgrade`. See "Sandbox ports" below. |
-| 60 | `60-register.yml` | Logins, an Admin-API key, the Proxmox provider, fio suggestions; on the first run `deploy/seed/seed-operator.py` (platform and billing configuration, flavors, public price plan, quota). Prints the URLs. |
+| 60 | `60-register.yml` | Best-effort gateway MAC announcements for `simple` SDN zones, logins, an Admin-API key, the Proxmox provider, fio suggestions; on the first run `deploy/seed/seed-operator.py` (platform and billing configuration, flavors, public price plan, quota). Prints the URLs. |
 
 Stage 40 no longer installs, waits for, upgrades or removes the RabbitMQ operator.
 Existing brokers/operators/PVCs remain for recovery; new sites need none.
@@ -73,7 +74,8 @@ cert-manager stays for TLS/ingress and the CSI gateway. k3s's bundled Traefik an
 ServiceLB serve the portal on the management host's ports 80 and 443. MetalLB and
 the services cluster arrive with split mode.
 
-**cert-manager v1.20.2 to v1.21.3** (`cert_manager_chart`, the platform BOM's pin).
+**cert-manager v1.21.4** (`cert_manager_chart`, the platform BOM's pin; v0.10.2 to
+v0.16.0 pin v1.21.3, older ones v1.20.2).
 1.21 lists Kubernetes 1.33 to 1.36, so the installer's 1.35.10 is inside it, and none
 of upstream's three 1.20 to 1.21 breaking items touches what the installer sets (the
 values are `crds.enabled: true` only). **No drill covers this path.**
@@ -82,12 +84,36 @@ values are `crds.enabled: true` only). **No drill covers this path.**
   Application with the new version, and ArgoCD upgrades it in place, CRDs included.
   The stage's wait (`rollout status deploy/cert-manager-webhook`) can pass on the old
   Deployment before ArgoCD has synced; read the Application (`k3s kubectl -n argocd
-  get application cert-manager`) for Synced and Healthy at v1.21.3.
+  get application cert-manager`) for Synced and Healthy at v1.21.4.
 - Stage 50, the services cluster (split mode): `make upgrade` does not run it, so
   cert-manager moves there at the next `make install` (`helm upgrade --install`
   from charts.jetstack.io, in place). Besides the product, plugin-barman-cloud uses
   it there (two Certificates and an Issuer, `cert-manager.io/v1`); none of the
   breaking items touches them.
+
+**Cilium 1.18.16 to 1.19.12 and proxmox-csi 0.5.15 to 0.5.17** (`cilium_chart`,
+`proxmox_csi_chart`) are on the services cluster only, so stage 50 moves them, at the next
+`make install`; `make upgrade` does not. Cilium 1.19 lists Kubernetes 1.32 to 1.35, so
+1.35.10 is inside it. While a node's Cilium agent restarts, open connections keep going, new
+pods wait, and DNS through Cilium's proxy fails on that node. Mounted volumes stay
+mounted. [managed-services.md](managed-services.md#a-cilium-move) has what upstream
+changed and the pre-flight check to make first. **No drill covers this path.**
+
+**Kamaji 26.12.4-edge, etcd v3.6.18 and plugin-barman-cloud v0.16.0** (`kamaji_image`, `kamaji_etcd_chart`,
+`kamaji_etcd_image_tag`, `barman_plugin`) are on the services cluster only and move at the next `make install` too.
+etcd is one server there: while it restarts, the API of every tenant cluster fails, and some tenant API servers
+answer again only minutes later. A new plugin restarts every PostgreSQL and FerretDB database with backups.
+Stage 50 gives both Kamaji charts the values of the platform BOM: more CPU and memory for the
+controller, no reports to the vendor, and a defragmentation of etcd on Sundays
+([managed-services.md](managed-services.md#a-kamaji-and-etcd-move)). **No drill covers this path.**
+
+**CloudNativePG 0.29.2** (`cnpg_chart`) is on both clusters. `make upgrade` moves it on the management cluster, where
+the new operator restarts the portal's own database; the next `make install` moves it on the services cluster,
+where it restarts every PostgreSQL and FerretDB database of the tenants
+([managed-services.md](managed-services.md#a-database-operator-move)). Stages 40 and 50 first shorten the shutdown of
+each of these databases (`smartShutdownTimeout`, 180 to 5 seconds, without a restart), so each is away for about half a minute
+and not for over three. A stage goes on when that fails: stage 40 shows an ignored error, stage 50 a line with
+`WARNING`. Run each in a quiet hour. **No drill covers this path.**
 
 ## Options
 
@@ -230,13 +256,15 @@ Not automated yet: the off-site copy, OTLP metrics, and pointing CloudNativePG a
 | `make identity-check` | What stage 10 would grant, align and take away, writing nothing. Run it before an upgrade that changes grants. |
 | `make templates` | Build new template versions now. Keeps two per OS and node. |
 | `make storage-rebench` | Re-run fio. Never changes the class of a live volume. |
-| `make add-node NODE=pve4` | Checks the node (version, empty, chrony, latency), drops the QDevice when the member count turns odd, joins, FRR, SDN apply, its template copies, fio, re-detect. Safe to re-run on a member. |
+| `make add-node NODE=pve4` | Checks the node (version, empty, chrony, latency) and, before the join, that an SDN apply harms nobody: no edit that nobody applied, and no leg added by hand on `services.network.bridge` ([a leg on another bridge is not seen](managed-services.md#the-path-from-tenants-to-the-platform)), drops the QDevice when the member count turns odd, joins, FRR, SDN apply, its template copies, fio, re-detect. Safe to re-run on a member. |
 | `make remove-node NODE=pve3` | Refuses while guests remain, destroys the node's template copies; a second run with `ARGS='-e pc_node_is_off=true'` deletes the member. |
 | `make mgmt-scale` | After adding servers to the inventory or raising `mgmt.vm.servers`: joins them to etcd. |
 | `make rustfs-upgrade VERSION=x.y.z` | Read the release notes and advisories first, and add the release digest to `versions.yml`. Stops RustFS, takes a VM snapshot, installs the pinned binary, verifies. |
 | `make rustfs-rollback` | Rolls the VM back to that snapshot, binary and data together. Anything written since is lost. |
 
 `add-node` needs SSH from the node to an existing member (`pvecm add --use_ssh`). On a 2-node cluster it does not set up the QDevice for you: it needs a machine outside the cluster.
+It also tries the [gateway MAC workaround](cloud-integration.md#gateway-mac-changes-on-simple-zones) on the new node when
+applicable, including on retries; if it cannot verify the setting, it warns and continues.
 
 ## Per-organization SSO: restrict Keycloak's egress
 
@@ -254,7 +282,7 @@ a CNI that enforces policies. The installer does not apply one, since the ranges
 
 ## Split mode: managed Kubernetes and databases
 
-**Without the installer.** A ProxCloud that was not installed from here, for example the [Compose install](../deploy/compose/README.md), can build managed Kubernetes and databases from the operator console instead: `./proxcloud-up.sh install --managed-services` sets `PROXCLOUD_PLATFORM_ENABLED` and turns VM template updates on with it (the job imports its two images through them), and System → Managed services then builds a seed VM and one platform cluster with the node groups `system`, `kamaji` and `dbaas`. That path needs no management host and no root credential in a vault; it has no tenant block volumes, no database backups and no sandboxes, it has not run on a lab, and it does not adopt the services cluster of this section. See [managed-services.md](managed-services.md) for the steps and for when to use which path; for managed object storage (`spec.objectStore` enabled on such a platform), the DNS record `s3.<site>` and the ports the ProxCloud API host must reach on the gateway are in [managed-object-storage.md](managed-object-storage.md#network-and-dns). The rest of this section is the installer's path.
+**Without the installer.** A ProxCloud that was not installed from here, for example the [Compose install](../deploy/compose/README.md), can build managed Kubernetes and databases from the operator console instead: `./proxcloud-up.sh install --managed-services` sets `PROXCLOUD_PLATFORM_ENABLED` and turns VM template updates on with it (the job imports its two images through them), and System → Managed services then builds a seed VM and one platform cluster with the node groups `system`, `kamaji` and `dbaas`. That path needs no management host and no root credential in a vault; it has block volumes for tenant clusters only with the gateway listener (`--cluster-gateway`), and it does not adopt the services cluster of this section. See [managed-services.md](managed-services.md) for the steps and for when to use which path; for managed object storage (`spec.objectStore` enabled on such a platform), the DNS record `s3.<site>` and the ports the ProxCloud API host must reach on the gateway are in [managed-object-storage.md](managed-object-storage.md#network-and-dns). The rest of this section is the installer's path.
 
 `proxcloud.mode: split` adds stage 50: Cluster API and CAPMOX on the mgmt cluster build a kubeadm **services cluster** of PVE VMs, which then runs Kamaji, its own Cluster API, ArgoCD, MetalLB, proxmox-csi and the database operators. ArgoCD's `default` project is locked there (no source, no destination): every Application on that cluster belongs to `proxcloud-k8s` or `proxcloud-dbaas`. While one there is still in `default`, stage 50 names it and stops before the lock: locked, it would stop syncing, and deleting it would delete nothing it created (on a tenant cluster, its control plane and VMs would stay). A Kubernetes provider whose ArgoCD AppProject is `default` (Admin → Cloud providers, or `config.argocd.project`) puts its tenant clusters there: set it to `proxcloud-k8s`, move its clusters' Applications, then run stage 50 again. Stage 60 registers the Kubernetes and database providers. Tenant clusters get persistent volumes from `services.kamaji.rwx_gib` (a NAS dataset per cluster) and from proxmox-csi through the CSI gateway, which stage 40 turns on in split mode: see [managed-k8s.md](managed-k8s.md#9-how-a-cluster-lands-on-proxmox). Stage 60 only registers these two providers when they do not exist yet, so `services.kamaji.*` and the chart version count at the first registration, and a re-run changes nothing on them. To change one later, see "Changing a setting later" in [managed-k8s.md](managed-k8s.md#2-provider-setup-admin--cloud-providers--add-provider--kubernetes). `services.iso_storage` (default `local`) receives each new node's kubeadm join token until the node joins: preflight refuses a shared store there, and on an install from before this rule `make upgrade` re-runs stage 10, which narrows the services token to that store and then checks with PVE that it is the only ISO store the token sees (`make identity-check` shows the changes first), see "Bootstrap ISOs" in [managed-k8s.md](managed-k8s.md#9-how-a-cluster-lands-on-proxmox).
 

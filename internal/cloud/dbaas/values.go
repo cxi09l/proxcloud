@@ -72,6 +72,15 @@ func BuildValues(cfg Config, spec DatabaseSpec) map[string]any {
 			values["opensearch"] = osBlock
 		}
 	}
+	if spec.Engine == EnginePostgreSQL && chartReadsOSBase(cfg.ChartVersion) {
+		base := PostgresOSBase
+		if spec.RestoreFrom != nil {
+			base = spec.RestoreFrom.OSBase
+		}
+		if base != "" {
+			values["postgresql"] = map[string]any{"osBase": base}
+		}
+	}
 	if spec.RestoreFrom != nil {
 		values["restore"] = restoreValues(cfg, spec.ID, spec.ProjectID, *spec.RestoreFrom)
 	}
@@ -88,7 +97,7 @@ func BuildValues(cfg Config, spec DatabaseSpec) map[string]any {
 		values["backup"] = backupValues(cfg, spec.Engine, spec.ID, spec.ProjectID, BackupSpec{
 			Enabled:       true,
 			Schedule:      DefaultBackupSchedule,
-			RetentionDays: cfg.Backup.defaultRetentionDays(spec.Engine),
+			RetentionDays: cfg.Backup.defaultRetentionDays(),
 		})
 	}
 	return values

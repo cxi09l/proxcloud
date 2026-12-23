@@ -14,7 +14,7 @@ var ErrBackupConflict = errors.New("database or backup settings changed; refresh
 
 // ErrBackupOff answers a backup request for a database made before its location
 // had the platform store: only its owner turns backups on, with SET_BACKUP.
-var ErrBackupOff = errors.New("backups are not turned on for this database; turn them on first (SET_BACKUP with enabled: true), which restarts its instances")
+var ErrBackupOff = errors.New("backups are not turned on for this database; turn them on first (SET_BACKUP with enabled: true), which can restart its instances")
 
 // errBackupUnwired stops a first patch before any write: the namespace and the
 // credentials come first, then the patch runs again on a fresh read.
@@ -25,9 +25,19 @@ var errBackupUnwired = errors.New("dbaas: database is not wired to the backup st
 // the same bucket. It is not authorization.
 const (
 	backupPolicyAnnotation = "proxcloud.io/backup-policy"
-	platformBackupPolicy   = "platform-postgresql-v1"
-	backupUnavailable      = "unavailable"
+	platformBackupPolicy   = "platform-db-v1"
+	// legacyPlatformBackupPolicy is the marker PostgreSQL databases were wired with while the platform store
+	// took no other engine. It stays on their Applications and means the same policy.
+	legacyPlatformBackupPolicy = "platform-postgresql-v1"
+	backupUnavailable          = "unavailable"
 )
+
+// platformBackupMarked reports whether the Application was wired to the platform-managed store, at creation or later.
+func platformBackupMarked(app map[string]any, engine string) bool {
+	marker := digStr(app, "metadata", "annotations", backupPolicyAnnotation)
+	return Capabilities[engine]["BACKUP"] &&
+		(marker == platformBackupPolicy || marker == legacyPlatformBackupPolicy && engine == EnginePostgreSQL)
+}
 
 // BackupPolicy is the client contract for this location, not authorization or
 // a claim that a backup exists. Legacy locations have no policy field.
@@ -35,26 +45,32 @@ func (c Config) BackupPolicy() string {
 	if !c.Backup.PlatformManaged {
 		return ""
 	}
-	if c.Validate() != nil || len(c.Engines[EnginePostgreSQL].Versions) == 0 {
+	if c.Validate() != nil {
 		return backupUnavailable
 	}
-	return platformBackupPolicy
+	for engine, offer := range c.Engines {
+		if len(offer.Versions) > 0 && c.BacksUp(engine) {
+			return platformBackupPolicy
+		}
+	}
+	return backupUnavailable
 }
 
-// platformBackupTarget returns the values of the project's own PostgreSQL
-// database at this location, nil for any other Application.
+// platformBackupTarget returns the values of the project's own database at
+// this location if the store takes its engine, nil for any other Application.
 func (s *Service) platformBackupTarget(app map[string]any, projectID, dbID string) map[string]any {
 	values, _ := dig(app, "spec", "source", "helm", "valuesObject").(map[string]any)
+	engine := digStr(values, "engine")
 	project := s.cfg.ArgoProject
 	if project == "" {
 		project = "proxcloud-dbaas"
 	}
-	if !s.cfg.Backup.Enabled() || projectID == "" || dbID == "" || digStr(app, "spec", "project") != project ||
+	if !s.cfg.BacksUp(engine) || projectID == "" || dbID == "" || digStr(app, "spec", "project") != project ||
 		digStr(app, "metadata", "labels", LabelProject) != projectID || digStr(app, "spec", "destination", "namespace") != NamespaceFor(projectID) ||
 		digStr(app, "spec", "destination", "server") != "https://kubernetes.default.svc" || digStr(app, "spec", "source", "targetRevision") == "" ||
 		digStr(app, "spec", "source", "chart") != s.cfg.ChartName || digStr(app, "spec", "source", "repoURL") != s.cfg.ChartRepo ||
 		digStr(values, "proxcloud", "projectId") != projectID || digStr(values, "proxcloud", "resourceId") != dbID ||
-		values["engine"] != EnginePostgreSQL || !slices.Contains(s.cfg.Engines[EnginePostgreSQL].Versions, digStr(values, "engineVersion")) {
+		(!slices.Contains(s.cfg.Engines[engine].Versions, digStr(values, "engineVersion")) && !VersionRetired(engine, digStr(values, "engineVersion"))) {
 		return nil
 	}
 	return values
@@ -76,11 +92,13 @@ func (s *Service) platformBackupOff(app map[string]any, projectID, dbID string) 
 // on. Schedule changes must not rotate it or point the application at a
 // different backup location.
 func (s *Service) platformBackupBlock(app map[string]any, projectID, dbID string) (map[string]any, error) {
-	block, _ := s.platformBackupTarget(app, projectID, dbID)["backup"].(map[string]any)
-	if digStr(app, "metadata", "annotations", backupPolicyAnnotation) != platformBackupPolicy || block["enabled"] != true {
+	values := s.platformBackupTarget(app, projectID, dbID)
+	block, _ := values["backup"].(map[string]any)
+	engine := digStr(values, "engine")
+	if !platformBackupMarked(app, engine) || block["enabled"] != true {
 		return nil, ErrBackupConflict
 	}
-	want := backupValues(s.cfg, EnginePostgreSQL, dbID, projectID, BackupSpec{Enabled: true})
+	want := backupValues(s.cfg, engine, dbID, projectID, BackupSpec{Enabled: true})
 	if _, err := PlatformRetentionDays(block["retentionDays"]); err != nil || !reflect.DeepEqual(block["s3"], want["s3"]) {
 		return nil, ErrBackupConflict
 	}
@@ -114,7 +132,7 @@ func (s *Service) setPlatformBackup(ctx context.Context, projectID, dbID string,
 			// What CREATE writes, in one patch: the marker and the block.
 			on := spec
 			if on.RetentionDays == 0 {
-				on.RetentionDays = s.cfg.Backup.defaultRetentionDays(EnginePostgreSQL)
+				on.RetentionDays = s.cfg.Backup.defaultRetentionDays()
 			}
 			meta := app["metadata"].(map[string]any)
 			annotations, _ := meta["annotations"].(map[string]any)
@@ -123,7 +141,15 @@ func (s *Service) setPlatformBackup(ctx context.Context, projectID, dbID string,
 				meta["annotations"] = annotations
 			}
 			annotations[backupPolicyAnnotation] = platformBackupPolicy
-			dig(app, "spec", "source", "helm", "valuesObject").(map[string]any)["backup"] = backupValues(s.cfg, EnginePostgreSQL, dbID, projectID, on)
+			values := dig(app, "spec", "source", "helm", "valuesObject").(map[string]any)
+			engine := digStr(values, "engine")
+			values["backup"] = backupValues(s.cfg, engine, dbID, projectID, on)
+			// The sidecar restarts these two anyway, so they take the provider's chart if it is newer: an older one starts
+			// the first backup before that restart, and it fails. The other engines keep their pin: a newer chart can restart them.
+			src := dig(app, "spec", "source").(map[string]any)
+			if pin := digStr(src, "targetRevision"); (engine == EnginePostgreSQL || engine == EngineFerretDB) && ValidateUpgradePath(pin, s.cfg.ChartVersion) == nil {
+				src["targetRevision"] = s.cfg.ChartVersion
+			}
 			return nil
 		}
 		block, err := s.platformBackupBlock(app, projectID, dbID)
@@ -139,10 +165,14 @@ func (s *Service) setPlatformBackup(ctx context.Context, projectID, dbID string,
 		}
 		// Only these keys belong to a schedule update. Keep runAt, restore,
 		// destination, credentials reference and unrelated chart extensions.
-		if spec.Schedule == "" {
-			delete(block, "schedule")
-		} else {
+		delete(block, "schedule")
+		delete(block, "incrementalSchedule") // mysql only, derived from the schedule
+		if spec.Schedule != "" {
 			block["schedule"] = spec.Schedule
+			engine := digStr(app, "spec", "source", "helm", "valuesObject", "engine")
+			if incr := IncrementalSchedule(engine, spec.Schedule); incr != "" {
+				block["incrementalSchedule"] = incr
+			}
 		}
 		block["retentionDays"] = days
 		block["keepBackups"] = keepBackups(spec.Schedule, days)
